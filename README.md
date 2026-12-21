@@ -81,6 +81,7 @@ python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 ```
 storyloom/
 ├── README.md
+├── LICENSE
 ├── PROVENANCE.md
 ├── .gitignore
 ├── docs/                    # 产品/架构/契约/验证/交付文档副本
@@ -98,3 +99,7 @@ storyloom/
 - 迁移仅支持限定旧布局子集；`needs_review`、歧义审批、缺失/非法 `version_order`、多修订历史、旧 P2 审批等按规则拒绝/报告，需人工处理；旧根只读，不隐式双写。
 - 未包含旧文件库实现与历史报告原件；它们保留在原 `screenwriting-skills` 仓库/归档中作为追溯证据。
 - 真实模型、真实小说内容、人工审核、生产数据、P2/Firecrawl 实机采集与 R3–R5 未纳入验证。
+
+## 许可证
+
+本项目采用 **MIT License**，完整条款见 [LICENSE](LICENSE)。Copyright (c) 2026 xue1long。
