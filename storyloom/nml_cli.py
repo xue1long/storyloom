@@ -1,0 +1,910 @@
+"""Safe command-line interface for the NML R1/R2 SQLite authoritative store.
+
+All domain writes go through :class:`storyloom.sqlite_source.SourceRepository`
+(one transactional write gate).  This module never falls back to the legacy
+file-based ``nml.py`` storage, never uses the network, and only reads the
+explicit JSON input files named on the command line (or stdin when ``-`` is
+given).
+
+Output contract
+---------------
+Every invocation writes one JSON document to stdout.  Successes are
+``{"status": "ok", "ok": true, "result": ...}`` except ``search`` which prints
+the repository ``search_report`` document directly and ``index-status`` which
+may report ``"unsupported"`` when the repository does not expose that read
+method.  Failures are ``{"status": "error"|"blocked", "ok": false,
+"error_code": ..., "message": ...}`` with stable, generic messages; no
+tracebacks, raw exception text, absolute paths, raw content or SQL are
+emitted.
+
+Exit codes
+----------
+0  success (including ``search`` statuses ``ok``, ``filtered`` and ``no_match``)
+2  domain rejection or blocked operation: invalid arguments/input, conflict,
+   not found, unauthorized, invariant violation, schema mismatch, storage or
+   backup failure, unhealthy doctor result, blocked search/migration result
+1  unexpected internal error
+
+Commands
+--------
+source:       register, grant, revoke, version, show, versions, list
+              (also available flat without the ``source`` prefix)
+candidate:    create, show, list
+card:         create, revise, show, history, archive, restore
+approval:     approve, revoke-approval
+query:        search, rebuild-index, index-status
+diagnostics:  status, doctor
+operations:   migrate, backup, backup-verify
+
+The global ``--db PATH`` option is required for every command.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Iterator
+
+try:  # package import (python -m storyloom.nml_cli)
+    from . import sqlite_source as _sqlite_source
+except ImportError:  # direct script execution
+    import sqlite_source as _sqlite_source
+
+
+MAX_INPUT_JSON_BYTES = 2_000_000
+MAX_SEARCH_LIMIT = 200
+DEFAULT_ACTOR = "local"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+_SAFE_MESSAGES = {
+    "invalid_args": "invalid command arguments",
+    "invalid_input": "invalid input",
+    "input_too_large": "input exceeds size limit",
+    "unsupported": "operation is not supported",
+    "not_found": "resource not found",
+    "conflict": "conflict with existing state",
+    "unauthorized": "operation not authorized",
+    "invariant_violation": "domain invariant rejected the operation",
+    "schema_mismatch": "database schema mismatch",
+    "storage_failure": "storage operation failed",
+    "verification_failed": "verification failed",
+    "unhealthy_database": "database health check failed",
+    "migration_blocked": "migration reported a blocking condition",
+    "backup_failed": "backup operation failed",
+    "internal_error": "unexpected internal error",
+}
+_BLOCKED_CODES = {
+    "unauthorized",
+    "invariant_violation",
+    "schema_mismatch",
+    "unhealthy_database",
+    "migration_blocked",
+}
+
+
+class _CliError(Exception):
+    """Static, safe CLI error."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        status: str = "error",
+        exit_code: int = 2,
+    ) -> None:
+        self.error_code = error_code if _CODE_RE.fullmatch(error_code) else "operation_rejected"
+        self.message = message
+        self.status = status if status in ("error", "blocked") else "error"
+        self.exit_code = exit_code
+        super().__init__(self.error_code)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "ok": False,
+            "error_code": self.error_code,
+            "message": self.message,
+        }
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never prints raw usage/errors or calls sys.exit."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> None:  # pragma: no cover - exercised via main
+        raise _CliError("invalid_args", "invalid command arguments")
+
+
+_ABS_WINDOWS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _looks_absolute_path(value: str) -> bool:
+    if not value or len(value) > 4096:
+        return False
+    if _ABS_WINDOWS_RE.match(value):
+        return True
+    if value.startswith("\\\\") and len(value) > 2:
+        return True
+    if value.lower().startswith("file:"):
+        return True
+    if value.startswith("/") and value.strip("/"):
+        return True
+    return False
+
+
+def _safe_basename(value: str) -> str:
+    """Reduce an absolute host path to a safe, non-revealing basename."""
+    raw = value
+    if raw.lower().startswith("file:"):
+        raw = raw[5:]
+    parts = [part for part in re.split(r"[\\/]+", raw) if part]
+    if parts and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        parts = parts[1:]
+    name = parts[-1] if parts else ""
+    if name in ("", ".", "..") or not _SAFE_BASENAME_RE.fullmatch(name):
+        return "redacted"
+    return name
+
+
+def _sanitize_output(value: Any) -> Any:
+    """Recursively remove absolute host paths from CLI output values.
+
+    Non-path metadata (status, counts, digests, IDs, relative paths) is kept.
+    Absolute Windows/POSIX/UNC/file-URI host paths become safe basenames.
+    """
+    if isinstance(value, dict):
+        return {key: _sanitize_output(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_output(item) for item in value]
+    if isinstance(value, str) and _looks_absolute_path(value):
+        return _safe_basename(value)
+    return value
+
+
+def _emit(payload: dict[str, Any]) -> None:
+    safe_payload = _sanitize_output(payload)
+    sys.stdout.write(json.dumps(safe_payload, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def _ok(result: Any) -> tuple[dict[str, Any], int]:
+    return {"status": "ok", "ok": True, "result": result}, 0
+
+
+def _payload_for_exception(exc: BaseException, context: str | None) -> tuple[dict[str, Any], int]:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and _CODE_RE.fullmatch(code):
+        status = "blocked" if code in _BLOCKED_CODES else "error"
+        message = _SAFE_MESSAGES.get(code)
+        if message is None:
+            if context == "backup":
+                message = "backup operation failed"
+            elif context == "migrate":
+                message = "migration operation failed"
+            else:
+                message = "operation rejected"
+        return {
+            "status": status,
+            "ok": False,
+            "error_code": code,
+            "message": message,
+        }, 2
+    if isinstance(exc, (sqlite3.Error, OSError)):
+        return {
+            "status": "error",
+            "ok": False,
+            "error_code": "storage_failure",
+            "message": _SAFE_MESSAGES["storage_failure"],
+        }, 2
+    return {
+        "status": "error",
+        "ok": False,
+        "error_code": "internal_error",
+        "message": _SAFE_MESSAGES["internal_error"],
+    }, 1
+
+
+@contextlib.contextmanager
+def _repo(db_path: str, *, initialize: bool = True) -> Iterator[Any]:
+    repository = _sqlite_source.SourceRepository(db_path, initialize=initialize)
+    try:
+        yield repository
+    finally:
+        close = getattr(repository, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _load_optional(name: str) -> Any:
+    """Lazily import an optional sibling module (migration/backup)."""
+    if __package__:
+        try:
+            return importlib.import_module(f"{__package__}.{name}")
+        except ImportError:
+            raise _CliError(
+                "unsupported", f"{name} module is not available"
+            ) from None
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        raise _CliError(
+            "unsupported", f"{name} module is not available"
+        ) from None
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError("invalid JSON constant")
+
+
+def _read_json_object(path_arg: str) -> dict[str, Any]:
+    """Read and validate one explicit JSON object input (file or stdin)."""
+    if path_arg == "-":
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        try:
+            raw = stream.read(MAX_INPUT_JSON_BYTES + 1)
+        except Exception:
+            raise _CliError("invalid_input", "input is not readable") from None
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+    else:
+        path = Path(path_arg)
+        try:
+            if not path.is_file():
+                raise _CliError("invalid_input", "input file is not readable")
+            if path.stat().st_size > MAX_INPUT_JSON_BYTES:
+                raise _CliError("input_too_large", "input file exceeds size limit")
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_INPUT_JSON_BYTES + 1)
+        except _CliError:
+            raise
+        except OSError:
+            raise _CliError("invalid_input", "input file is not readable") from None
+    if len(raw) > MAX_INPUT_JSON_BYTES:
+        raise _CliError("input_too_large", "input exceeds size limit")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _CliError("invalid_input", "input is not valid UTF-8") from None
+    try:
+        value = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, TypeError):
+        raise _CliError("invalid_input", "input is not valid JSON") from None
+    if not isinstance(value, dict):
+        raise _CliError("invalid_input", "input JSON must be an object")
+    return value
+
+
+def _row_dict(cursor: sqlite3.Cursor, row: Any) -> dict[str, Any]:
+    if isinstance(row, sqlite3.Row):
+        return dict(row)
+    columns = [item[0] for item in cursor.description or ()]
+    return dict(zip(columns, row))
+
+
+def _source_dynamic(repository: Any, names: tuple[str, ...], *args: Any) -> Any:
+    for name in names:
+        method = getattr(repository, name, None)
+        if callable(method):
+            return True, method(*args)
+    return False, None
+
+
+def _show_source(repository: Any, source_id: str) -> dict[str, Any]:
+    found, result = _source_dynamic(
+        repository, ("get_source", "show_source", "query_source"), source_id
+    )
+    if found:
+        if result is None:
+            raise _CliError("not_found", "resource not found")
+        return result
+    db = getattr(repository, "db", None)
+    if db is None:
+        raise _CliError("unsupported", "source lookup is not available")
+    if not isinstance(source_id, str) or not _ID_RE.fullmatch(source_id):
+        raise _CliError("invalid_input", "invalid input")
+    try:
+        cursor = db.execute(
+            "SELECT source_id,title,lifecycle,auth_revision,created_at_ms,updated_at_ms "
+            "FROM sources WHERE source_id=?",
+            (source_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise _CliError("not_found", "resource not found")
+        record = _row_dict(cursor, row)
+        try:
+            grants_cursor = db.execute(
+                "SELECT principal,granted,grant_revision,changed_at_ms "
+                "FROM source_grants WHERE source_id=? ORDER BY principal",
+                (source_id,),
+            )
+            record["grants"] = [
+                _row_dict(grants_cursor, item) for item in grants_cursor.fetchall()
+            ]
+        except sqlite3.Error:
+            pass
+        return record
+    except _CliError:
+        raise
+    except sqlite3.Error:
+        raise _CliError("storage_failure", _SAFE_MESSAGES["storage_failure"]) from None
+
+
+def _list_sources(repository: Any) -> list[Any]:
+    found, result = _source_dynamic(repository, ("list_sources",))
+    if found:
+        return result
+    db = getattr(repository, "db", None)
+    if db is None:
+        raise _CliError("unsupported", "source listing is not available")
+    try:
+        cursor = db.execute(
+            "SELECT source_id,title,lifecycle,auth_revision,created_at_ms,updated_at_ms "
+            "FROM sources ORDER BY source_id"
+        )
+        return [_row_dict(cursor, row) for row in cursor.fetchall()]
+    except sqlite3.Error:
+        raise _CliError("storage_failure", _SAFE_MESSAGES["storage_failure"]) from None
+
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
+def _h_register(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.register(
+            args.source_id, args.title, actor=DEFAULT_ACTOR, idempotency_key=args.key
+        )
+    return _ok(out)
+
+
+def _h_grant(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.grant(
+            args.source_id,
+            args.principal,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_revoke(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.revoke(
+            args.source_id,
+            args.principal,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_version(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.version(
+            args.source_id,
+            args.version_id,
+            args.source_ref,
+            args.sha256,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_show(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = _show_source(repository, args.source_id)
+    return _ok(out)
+
+
+def _h_versions(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.list_versions(args.source_id)
+    return _ok(out)
+
+
+def _h_list(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        if getattr(args, "source_id", None):
+            out = repository.list_versions(args.source_id)
+        else:
+            out = _list_sources(repository)
+    return _ok(out)
+
+
+def _h_candidate_create(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    payload = _read_json_object(args.payload_file)
+    with _repo(args.db) as repository:
+        out = repository.create_candidate(
+            args.candidate_id,
+            args.source_id,
+            args.version_id,
+            payload,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_candidate_show(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.get_candidate(args.candidate_id)
+    if out is None:
+        raise _CliError("not_found", "resource not found")
+    return _ok(out)
+
+
+def _h_candidate_list(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        if args.source_id is not None:
+            out = repository.list_candidates(args.source_id)
+        else:
+            out = repository.list_candidates()
+    return _ok(out)
+
+
+def _h_card_create(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    content = _read_json_object(args.content_file)
+    with _repo(args.db) as repository:
+        out = repository.create_card(
+            args.card_id,
+            args.candidate_id,
+            content,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_card_revise(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if args.expected_revision < 1:
+        raise _CliError("invalid_input", "invalid revision")
+    content = _read_json_object(args.content_file)
+    with _repo(args.db) as repository:
+        out = repository.revise_card(
+            args.card_id,
+            args.expected_revision,
+            args.candidate_id,
+            content,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_card_show(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.get_card(args.card_id)
+    if out is None:
+        raise _CliError("not_found", "resource not found")
+    return _ok(out)
+
+
+def _h_card_history(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.list_card_revisions(args.card_id)
+    return _ok(out)
+
+
+def _h_card_archive(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.archive_card(
+            args.card_id, actor=DEFAULT_ACTOR, idempotency_key=args.key
+        )
+    return _ok(out)
+
+
+def _h_card_restore(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.restore_card(
+            args.card_id, actor=DEFAULT_ACTOR, idempotency_key=args.key
+        )
+    return _ok(out)
+
+
+def _h_approve(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if args.revision < 1:
+        raise _CliError("invalid_input", "invalid revision")
+    with _repo(args.db) as repository:
+        out = repository.approve(
+            args.card_id,
+            args.revision,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(out)
+
+
+def _h_revoke_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.revoke_approval(
+            args.card_id, actor=DEFAULT_ACTOR, idempotency_key=args.key
+        )
+    return _ok(out)
+
+
+def _h_search(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if not isinstance(args.limit, int) or args.limit < 1 or args.limit > MAX_SEARCH_LIMIT:
+        raise _CliError("invalid_input", "invalid search limit")
+    tags = args.tags if args.tags else None
+    with _repo(args.db, initialize=False) as repository:
+        report = repository.search_report(
+            query=args.query,
+            type=args.type,
+            tags=tags,
+            source_id=args.source_id,
+            limit=args.limit,
+            actor=args.actor,
+        )
+    if not isinstance(report, dict):
+        raise _CliError("internal_error", "unexpected internal error", exit_code=1)
+    status = report.get("status")
+    if status in ("blocked", "error", "failed"):
+        return report, 2
+    return report, 0
+
+
+def _h_rebuild_index(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db) as repository:
+        out = repository.rebuild_index(
+            actor=DEFAULT_ACTOR, idempotency_key=args.key
+        )
+    return _ok(out)
+
+
+def _h_index_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        method = getattr(repository, "index_status", None)
+        if not callable(method):
+            return (
+                {
+                    "status": "unsupported",
+                    "ok": True,
+                    "result": None,
+                    "message": "index status is not available",
+                },
+                0,
+            )
+        out = method()
+    return _ok(out)
+
+
+def _h_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.status()
+    return _ok(out)
+
+
+def _h_doctor(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.doctor()
+    if isinstance(out, dict) and out.get("ok") is False:
+        return (
+            {
+                "status": "blocked",
+                "ok": False,
+                "error_code": "unhealthy_database",
+                "message": _SAFE_MESSAGES["unhealthy_database"],
+                "result": out,
+            },
+            2,
+        )
+    return _ok(out)
+
+
+def _h_migrate(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    module = _load_optional("migration")
+    migrate = getattr(module, "migrate_legacy", None)
+    if not callable(migrate):
+        raise _CliError("unsupported", "migration operation is not supported")
+    dry_run = not bool(args.apply)
+    out = migrate(args.old_root, args.db, dry_run=dry_run, backup_path=args.backup)
+    if isinstance(out, dict):
+        status = out.get("status")
+        if status in ("blocked", "error", "failed") or out.get("ok") is False:
+            return (
+                {
+                    "status": "blocked",
+                    "ok": False,
+                    "error_code": "migration_blocked",
+                    "message": _SAFE_MESSAGES["migration_blocked"],
+                    "result": out,
+                },
+                2,
+            )
+    return _ok(out)
+
+
+def _h_backup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    module = _load_optional("backup")
+    backup_database = getattr(module, "backup_database", None)
+    if not callable(backup_database):
+        raise _CliError("unsupported", "backup operation is not supported")
+    out = backup_database(args.db, args.output)
+    if isinstance(out, dict) and out.get("status") not in (None, "ok"):
+        return (
+            {
+                "status": "blocked",
+                "ok": False,
+                "error_code": "backup_failed",
+                "message": _SAFE_MESSAGES["backup_failed"],
+                "result": out,
+            },
+            2,
+        )
+    return _ok(out)
+
+
+def _h_backup_verify(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    module = _load_optional("backup")
+    verify_backup = getattr(module, "verify_backup", None)
+    if not callable(verify_backup):
+        raise _CliError("unsupported", "backup verification is not supported")
+    out = verify_backup(args.path)
+    if not isinstance(out, dict):
+        raise _CliError("internal_error", "unexpected internal error", exit_code=1)
+    ok = out.get("ok") if "ok" in out else out.get("status") == "ok"
+    if ok:
+        return _ok(out)
+    raw_errors = out.get("errors")
+    errors = raw_errors if isinstance(raw_errors, list) else []
+    safe_errors = [
+        item for item in errors if isinstance(item, str) and _CODE_RE.fullmatch(item)
+    ]
+    code = safe_errors[0] if safe_errors else "verification_failed"
+    safe_result = {key: value for key, value in out.items() if key != "path"}
+    safe_result["errors"] = safe_errors
+    return (
+        {
+            "status": "blocked",
+            "ok": False,
+            "error_code": code,
+            "message": _SAFE_MESSAGES["verification_failed"],
+            "result": safe_result,
+        },
+        2,
+    )
+
+
+_HANDLERS = {
+    "register": _h_register,
+    "grant": _h_grant,
+    "revoke": _h_revoke,
+    "version": _h_version,
+    "show": _h_show,
+    "versions": _h_versions,
+    "list": _h_list,
+    "candidate.create": _h_candidate_create,
+    "candidate.show": _h_candidate_show,
+    "candidate.list": _h_candidate_list,
+    "card.create": _h_card_create,
+    "card.revise": _h_card_revise,
+    "card.show": _h_card_show,
+    "card.history": _h_card_history,
+    "card.archive": _h_card_archive,
+    "card.restore": _h_card_restore,
+    "approve": _h_approve,
+    "revoke-approval": _h_revoke_approval,
+    "search": _h_search,
+    "rebuild-index": _h_rebuild_index,
+    "index-status": _h_index_status,
+    "status": _h_status,
+    "doctor": _h_doctor,
+    "migrate": _h_migrate,
+    "backup": _h_backup,
+    "backup-verify": _h_backup_verify,
+}
+
+
+def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    command = args.command
+    if command == "source":
+        command = args.source_cmd
+    elif command == "candidate":
+        command = "candidate." + args.candidate_cmd
+    elif command == "card":
+        command = "card." + args.card_cmd
+    handler = _HANDLERS.get(command)
+    if handler is None:
+        raise _CliError("invalid_args", "invalid command arguments")
+    return handler(args)
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+def _add_source_ops(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("register", help="register a source record")
+    parser.add_argument("source_id")
+    parser.add_argument("title")
+    parser.add_argument("--key", required=True, metavar="KEY", help="idempotency key")
+
+    for name, help_text in (
+        ("grant", "grant local authorization for a source"),
+        ("revoke", "revoke local authorization for a source"),
+    ):
+        parser = subparsers.add_parser(name, help=help_text)
+        parser.add_argument("source_id")
+        parser.add_argument("principal")
+        parser.add_argument("--key", required=True, metavar="KEY")
+
+    parser = subparsers.add_parser("version", help="register a source version")
+    parser.add_argument("source_id")
+    parser.add_argument("version_id")
+    parser.add_argument("source_ref")
+    parser.add_argument("sha256")
+    parser.add_argument("--key", required=True, metavar="KEY")
+
+    parser = subparsers.add_parser("show", help="show one source record")
+    parser.add_argument("source_id")
+
+    parser = subparsers.add_parser("versions", help="list versions of one source")
+    parser.add_argument("source_id")
+
+    parser = subparsers.add_parser("list", help="list sources, or versions if SOURCE_ID given")
+    parser.add_argument("source_id", nargs="?")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _SafeArgumentParser(
+        prog="nml-cli",
+        description=__doc__,
+        epilog=(
+            "Exit codes: 0 success; 2 domain rejection/blocked or invalid arguments; "
+            "1 unexpected internal error. All output is JSON on stdout."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--db", required=True, metavar="PATH", help="authoritative SQLite database path"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="JSON output (always enabled; compatibility flag)"
+    )
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    # Source commands are available flat and under ``source``.
+    _add_source_ops(sub)
+    source = sub.add_parser("source", help="source registry commands")
+    source_sub = source.add_subparsers(
+        dest="source_cmd", required=True, metavar="ACTION"
+    )
+    _add_source_ops(source_sub)
+
+    # Candidate commands.
+    candidate = sub.add_parser("candidate", help="candidate commands")
+    candidate_sub = candidate.add_subparsers(
+        dest="candidate_cmd", required=True, metavar="ACTION"
+    )
+    p = candidate_sub.add_parser("create", help="create a candidate from an explicit JSON payload")
+    p.add_argument("candidate_id")
+    p.add_argument("--source-id", "--source", dest="source_id", required=True)
+    p.add_argument("--version-id", dest="version_id", required=True)
+    p.add_argument("--payload-file", required=True, metavar="PATH|-")
+    p.add_argument("--key", required=True, metavar="KEY")
+    p = candidate_sub.add_parser("show", help="show one candidate")
+    p.add_argument("candidate_id")
+    p = candidate_sub.add_parser("list", help="list candidates, optionally by source")
+    p.add_argument("--source-id", "--source", dest="source_id", default=None)
+
+    # Card commands.
+    card = sub.add_parser("card", help="material card commands")
+    card_sub = card.add_subparsers(dest="card_cmd", required=True, metavar="ACTION")
+    p = card_sub.add_parser("create", help="create a material card revision 1")
+    p.add_argument("card_id")
+    p.add_argument("--candidate", dest="candidate_id", required=True)
+    p.add_argument("--content-file", required=True, metavar="PATH|-")
+    p.add_argument("--key", required=True, metavar="KEY")
+    p = card_sub.add_parser("revise", help="create a new revision of a material card")
+    p.add_argument("card_id")
+    p.add_argument("--expected-revision", type=int, required=True)
+    p.add_argument("--candidate", dest="candidate_id", required=True)
+    p.add_argument("--content-file", required=True, metavar="PATH|-")
+    p.add_argument("--key", required=True, metavar="KEY")
+    p = card_sub.add_parser("show", help="show one material card")
+    p.add_argument("card_id")
+    p = card_sub.add_parser("history", help="list revisions of one material card")
+    p.add_argument("card_id")
+    for name, help_text in (
+        ("archive", "archive a material card"),
+        ("restore", "restore an archived material card"),
+    ):
+        p = card_sub.add_parser(name, help=help_text)
+        p.add_argument("card_id")
+        p.add_argument("--key", required=True, metavar="KEY")
+
+    # Approval commands.
+    p = sub.add_parser("approve", help="approve an exact card revision")
+    p.add_argument("card_id")
+    p.add_argument("--revision", type=int, required=True)
+    p.add_argument("--key", required=True, metavar="KEY")
+    p = sub.add_parser("revoke-approval", help="revoke the current approval of a card")
+    p.add_argument("card_id")
+    p.add_argument("--key", required=True, metavar="KEY")
+
+    # Query/index commands.
+    p = sub.add_parser("search", help="query eligible approved cards")
+    p.add_argument("--query", default=None)
+    p.add_argument("--type", dest="type", default=None)
+    p.add_argument("--tag", dest="tags", action="append", default=None)
+    p.add_argument("--source-id", "--source", dest="source_id", default=None)
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--actor", default=DEFAULT_ACTOR)
+    p = sub.add_parser("rebuild-index", help="rebuild the derived search index")
+    p.add_argument("--key", required=True, metavar="KEY")
+    sub.add_parser("index-status", help="show derived index status if supported")
+
+    # Diagnostics.
+    sub.add_parser("status", help="show database status")
+    sub.add_parser("doctor", help="run read-only health checks")
+
+    # Explicit migration/backup operations.
+    p = sub.add_parser("migrate", help="explicitly migrate read-only legacy data")
+    p.add_argument("old_root")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="precheck only (default)")
+    mode.add_argument("--apply", action="store_true", help="apply the migration")
+    p.add_argument("--backup", default=None, metavar="PATH")
+    p = sub.add_parser("backup", help="create a consistent verified SQLite backup")
+    p.add_argument("--output", required=True, metavar="PATH")
+    p = sub.add_parser("backup-verify", help="verify a backup artifact read-only")
+    p.add_argument("path")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except _CliError as exc:
+        _emit(exc.payload())
+        return exc.exit_code
+    except SystemExit as exc:  # --help / -h
+        if exc.code is None:
+            return 0
+        return exc.code if isinstance(exc.code, int) else 2
+    context = args.command if args.command in ("backup", "migrate") else None
+    try:
+        payload, exit_code = _dispatch(args)
+        try:
+            text = json.dumps(
+                _sanitize_output(payload), ensure_ascii=False, sort_keys=True
+            )
+        except (TypeError, ValueError):
+            raise _CliError(
+                "internal_error", _SAFE_MESSAGES["internal_error"], exit_code=1
+            ) from None
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+        return exit_code
+    except _CliError as exc:
+        _emit(exc.payload())
+        return exc.exit_code
+    except Exception as exc:
+        payload, exit_code = _payload_for_exception(exc, context)
+        _emit(payload)
+        return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
