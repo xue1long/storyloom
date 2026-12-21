@@ -4,14 +4,14 @@
 
 - 项目名称：**叙事织库 / Storyloom**
 - 仓库/包名：`storyloom`（Python 包 `storyloom`；本仓库是独立项目）
-- 来源：由 `screenwriting-skills` 分支 `xue1long/nml-r1r2-sqlite-v1` 的新架构模块拆分为独立仓库；来源功能候选 `0e4eedbd2e60562abc94c4d9217e0974a0905800`、文档提交 `7b0a27fca6c14ed4fb1549fd9ee3f2fcc27b588a`
+- 来源：由 `screenwriting-skills` 仓库的新架构模块拆分为独立仓库；来源功能提交 `0e4eedbd2e60562abc94c4d9217e0974a0905800`、文档提交 `7b0a27fca6c14ed4fb1549fd9ee3f2fcc27b588a`
 - 历史兼容：`NML-*` 文档编号、旧文件库 `nml.py`、历史报告保留在原项目/归档中，不在本仓库的运行时权威路径内；本仓库只包含新架构实现、测试与文档副本。
 
 ## 范围与状态
 
 - 当前实现为本地离线工程候选（SQLite 单一事务权威），不依赖第三方包，仅使用 Python 标准库与 `sqlite3`。
 - P2/Firecrawl 外部采集不在本仓库当前范围；真实模型/真实内容/人工审核/生产数据/外部集成未验证或未授权。
-- 独立验证：测试部定向复验与本仓库功能候选 `0e4eedb` 的通过记录见 `docs/testing-recheck-0e4eedb.md`；安全部复验见 `docs/security-recheck-0e4eedb.md`；最终交付报告见 `docs/delivery-report-v1.0.md`。拆仓后的本仓库重新运行测试的结果见本文件下方及提交记录。
+- 独立验证：独立测试定向复验与本仓库功能候选 `0e4eedb` 的通过记录见 `docs/testing-recheck-0e4eedb.md`；独立安全复验见 `docs/security-recheck-0e4eedb.md`；最终交付报告见 `docs/delivery-report-v1.0.md`。拆仓后的本仓库重新运行测试的结果见本文件下方及提交记录。
 
 ## 模块结构
 
@@ -32,7 +32,7 @@
 # 来源登记、授权与版本
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 source register src-1 "示例来源" --key k-reg
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 source grant src-1 local --key k-grant
-python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 source version src-1 v1 "local://src-1/v1" "sha256:<64位小写十六进制内容摘要>" --key k-ver
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 source version src-1 v1 "https://example.org/src-1/v1" "sha256:<64位小写十六进制内容摘要>" --key k-ver
 
 # Candidate / Card / 审批
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 candidate create c1 --source-id src-1 --version-id v1 --payload-file .\payload.json --key k-cand

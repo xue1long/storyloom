@@ -2,8 +2,7 @@
 
 - Project name: 叙事织库 / Storyloom
 - Repository creation date: 2026-12-22
-- Source repository/workspace: `C:\Users\HP\orca\workspaces\screenwriting-skills\nml-r1r2-sqlite-v1`
-- Source repository remote/branch: `https://github.com/xue1long/screenwriting-skills.git` / `xue1long/nml-r1r2-sqlite-v1`
+- Source repository: `https://github.com/xue1long/screenwriting-skills`
 - Source functional candidate commit (validated): `0e4eedbd2e60562abc94c4d9217e0974a0905800`
 - Source docs naming commit: `7b0a27fca6c14ed4fb1549fd9ee3f2fcc27b588a`
 
