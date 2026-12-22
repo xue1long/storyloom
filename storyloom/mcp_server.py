@@ -27,8 +27,18 @@ def dispatch(msg, db_path):
             return {"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Unknown tool or invalid parameters"}}
         args = params.get("arguments", {})
         if not isinstance(args,dict) or set(args)-set(SCHEMA["properties"]):
-            return {"jsonrpc":"2.0","id":ident,"result":{"isError":True,"content":[{"type":"text","text":"Invalid parameters"}]}}
-        result = formal_search(db_path, **args)
+            return {"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Invalid parameters"}}
+        valid = (("query" not in args or isinstance(args["query"],str)) and
+                 ("type" not in args or isinstance(args["type"],str)) and
+                 ("source_id" not in args or isinstance(args["source_id"],str)) and
+                 ("tags" not in args or isinstance(args["tags"],list) and all(isinstance(t,str) for t in args["tags"])) and
+                 ("limit" not in args or args["limit"].__class__ is int and 1 <= args["limit"] <= 20))
+        if not valid:
+            return {"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Invalid parameters"}}
+        try:
+            result = formal_search(db_path, **args)
+        except Exception:
+            return {"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Invalid parameters"}}
         return {"jsonrpc":"2.0","id":ident,"result":{"isError":result["status"]=="blocked","content":[{"type":"text","text":json.dumps(result,separators=(",",":"))}]}}
     else:
         return {"jsonrpc":"2.0","id":ident,"error":{"code":-32601,"message":"Method not found"}}
