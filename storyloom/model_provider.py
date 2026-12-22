@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 import urllib.request
+import uuid
 from urllib.request import Request, HTTPRedirectHandler
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -125,7 +126,12 @@ class _NoRedirect(HTTPRedirectHandler):
 
 class OpenAIChatCompletionsTransport:
     """Bounded HTTPS urllib transport; tests should inject a fake opener/transport."""
-    def __init__(self, *, opener=None):
+    def __init__(self, *, opener=None, session_id=None):
+        if session_id is None:
+            session_id = uuid.uuid4().hex
+        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session_id):
+            raise ModelProviderError("invalid_config")
+        self.session_id = session_id
         # An empty ProxyHandler map disables urllib's implicit HTTP(S)_PROXY lookup.
         self.opener = opener if opener is not None else urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect()
@@ -135,7 +141,11 @@ class OpenAIChatCompletionsTransport:
         system = ("Storyloom " + task + " contract. Prompt version: " + prompt_version + ". "
                   "Return only a JSON object; generate candidates or draft cards and never approve.")
         body = json.dumps({"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":json.dumps(payload,ensure_ascii=False,separators=(",",":"))}], "temperature":temperature,"max_tokens":max_output_tokens},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
-        req = Request(base_url.rstrip("/") + "/chat/completions", data=body, method="POST", headers={"Authorization":"Bearer " + api_key,"Content-Type":"application/json"})
+        req = Request(base_url.rstrip("/") + "/chat/completions", data=body, method="POST", headers={
+            "Authorization":"Bearer " + api_key, "Content-Type":"application/json",
+            "User-Agent":"Storyloom/0.1 (local research client)",
+            "x-opencode-session":self.session_id,
+        })
         try:
             with self.opener.open(req, timeout=timeout) as response:
                 status = getattr(response,"status",200)
@@ -187,7 +197,7 @@ def validate_model_output(task, value):
 class ModelProvider:
     provider_type="model"
     def __init__(self,config,transport=None,*,sleep=time.sleep):
-        self.config=config; self.transport=transport; self.sleep=sleep; self.records=[]; self._calls=0
+        self.config=config; self.transport=transport if transport is not None else OpenAIChatCompletionsTransport(); self.sleep=sleep; self.records=[]; self._calls=0
     def call(self,task,payload,permission,budget=None):
         c=self.config
         if not c.enabled: raise ModelProviderError("disabled")
@@ -203,7 +213,7 @@ class ModelProvider:
             if budget.get("max_input_chars",c.max_input_chars)<chars or self._calls>=budget.get("max_calls",10**9): raise ModelProviderError("budget_exhausted")
         key=getattr(c, "api_key", "") or os.environ.get(c.api_key_env)
         if not key: raise ModelProviderError("missing_api_key")
-        transport=self.transport or OpenAIChatCompletionsTransport()
+        transport=self.transport
         self._calls+=1; started=time.monotonic(); last="network_error"
         for attempt in range(1,c.max_attempts+1):
             try:

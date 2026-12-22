@@ -104,6 +104,9 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(opener.request.full_url, "https://example.invalid/openai/v1/chat/completions")
         self.assertEqual(opener.request.get_method(), "POST")
         self.assertEqual(opener.request.get_header("Authorization"), "Bearer dummy-secret-key")
+        self.assertEqual(opener.request.get_header("User-agent"), "Storyloom/0.1 (local research client)")
+        self.assertNotIn("Python-urllib", opener.request.get_header("User-agent"))
+        self.assertTrue(opener.request.get_header("X-opencode-session"))
         body = json.loads(opener.request.data)
         self.assertEqual(body["model"], "dummy-model")
         self.assertEqual(body["temperature"], 0.3)
@@ -112,6 +115,33 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("dummy-secret-key", opener.request.data.decode())
         self.assertEqual(provider.records[0].prompt_version, "test-v1")
         self.assertEqual(provider.records[0].usage["total_tokens"], 9)
+
+    def test_provider_reuses_session_across_retry_and_tasks(self):
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, n): return json.dumps({"choices":[{"message":{"content":"{\"candidates\":[],\"warnings\":[],\"cards\":[]}"}}]}).encode()[:n]
+        class StatusError(Exception):
+            status_code = 503
+        class Opener:
+            def __init__(self): self.requests = []; self.count = 0
+            def open(self, request, timeout):
+                self.requests.append(request)
+                self.count += 1
+                if self.count == 1: raise StatusError()
+                return Response()
+        cfg, permission = load_provider_config_file_from_dict(config_dict())
+        opener = Opener()
+        transport = OpenAIChatCompletionsTransport(opener=opener)
+        provider = ModelProvider(cfg, transport, sleep=lambda _: None)
+        provider.call("extract", {}, permission)
+        provider.call("distill", {}, permission)
+        sessions = [r.get_header("X-opencode-session") for r in opener.requests]
+        self.assertEqual(len(sessions), 3)
+        self.assertTrue(sessions[0])
+        self.assertEqual(len(set(sessions)), 1)
+        self.assertTrue(all(r.get_header("User-agent") == "Storyloom/0.1 (local research client)" for r in opener.requests))
 
     def test_default_opener_ignores_environment_proxy(self):
         class Response:
