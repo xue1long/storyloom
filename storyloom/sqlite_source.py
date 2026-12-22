@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _UPGRADABLE_SCHEMA_VERSION = 4
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -183,6 +183,28 @@ _V5_TABLE_STATEMENTS = (
   credits INTEGER NOT NULL CHECK(credits>=0),
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY(provider, period)
+);""",
+)
+
+_V6_TABLE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS collection_watermarks(
+  proposal_id TEXT PRIMARY KEY REFERENCES collection_proposals(proposal_id),
+  source_id TEXT NOT NULL,
+  url TEXT NOT NULL CHECK(length(url) BETWEEN 1 AND 2048),
+  approval_revision INTEGER NOT NULL CHECK(approval_revision>0),
+  last_checked_at_ms INTEGER NOT NULL,
+  last_success_at_ms INTEGER,
+  last_content_sha256 TEXT CHECK(last_content_sha256 IS NULL OR (length(last_content_sha256)=71 AND substr(last_content_sha256,1,7)='sha256:')),
+  last_version_id TEXT,
+  last_status TEXT NOT NULL CHECK(last_status IN ('success','unchanged','failed','reapproval_required')),
+  last_failure_reason TEXT,
+  updated_at_ms INTEGER NOT NULL
+);""",
+    """CREATE TABLE IF NOT EXISTS collection_sync_locks(
+  name TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  acquired_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>acquired_at_ms)
 );""",
 )
 
@@ -363,7 +385,7 @@ BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
 CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_replace BEFORE INSERT ON source_ingest_meta
 WHEN EXISTS(SELECT 1 FROM source_ingest_meta WHERE source_id=NEW.source_id AND version_id=NEW.version_id)
 BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
-""" + "\n".join(_V5_TABLE_STATEMENTS) + "\n"
+""" + "\n".join(_V5_TABLE_STATEMENTS + _V6_TABLE_STATEMENTS) + "\n"
 
 _INDEX_DDL = """
 CREATE TABLE IF NOT EXISTS index_meta(
@@ -402,6 +424,8 @@ _REQUIRED_TABLE_COLUMNS = {
     "collection_approvals": ["proposal_id", "source_id", "approval_revision", "collection_path", "access", "processing", "raw_retention", "rights_basis", "reviewer", "state", "failure_reason", "approved_at_ms", "updated_at_ms"],
     "collection_runs": ["run_id", "command", "proposal_id", "collection_path", "provider", "execution_mode", "upstream_version", "status", "target_status", "failure_reason", "warnings_json", "report_json", "report_sha256", "created_at_ms"],
     "provider_usage": ["provider", "period", "credits", "updated_at_ms"],
+    "collection_watermarks": ["proposal_id", "source_id", "url", "approval_revision", "last_checked_at_ms", "last_success_at_ms", "last_content_sha256", "last_version_id", "last_status", "last_failure_reason", "updated_at_ms"],
+    "collection_sync_locks": ["name", "owner", "acquired_at_ms", "expires_at_ms"],
 }
 # Schema v4 and v5 share the same protection triggers; v4 databases are
 # validated against this tuple before any upgrade DDL runs.
@@ -820,7 +844,7 @@ class SourceRepository:
                     if initialize:
                         self.db.execute("PRAGMA journal_mode=WAL")
                         self.db.execute("PRAGMA synchronous=FULL")
-                elif row[0] == _UPGRADABLE_SCHEMA_VERSION and initialize:
+                elif row[0] in (_UPGRADABLE_SCHEMA_VERSION, 5) and initialize:
                     # v4 -> v5: validate the v4 protection triggers first,
                     # then create the collection tables and bump the version
                     # in one atomic transaction.  Read-only opens of v4 (or
@@ -894,7 +918,7 @@ class SourceRepository:
             pass
 
     def _validate_collection_schema_unlocked(self) -> None:
-        """Verify the v5 collection tables exist with their exact columns."""
+        """Verify the v6 collection tables exist with their exact columns."""
         try:
             tables = {
                 row[0] for row in self.db.execute(
@@ -904,7 +928,8 @@ class SourceRepository:
         except sqlite3.Error:
             raise SchemaMismatch() from None
         for table in ("collection_proposals", "collection_approvals",
-                      "collection_runs", "provider_usage"):
+                      "collection_runs", "provider_usage", "collection_watermarks",
+                      "collection_sync_locks"):
             if table not in tables:
                 raise SchemaMismatch()
             try:
@@ -917,7 +942,7 @@ class SourceRepository:
                 raise SchemaMismatch()
 
     def _upgrade_v4_to_v5(self) -> None:
-        """Atomically upgrade an initialized v4 database to schema v5.
+        """Atomically upgrade an initialized v4/v5 database to schema v6.
 
         Runs in one BEGIN IMMEDIATE transaction; any failure rolls back all
         v5 DDL and the version bump so no partially upgraded state is left.
@@ -939,24 +964,29 @@ class SourceRepository:
                 self._validate_required_triggers()
                 self.db.execute("COMMIT")
                 return
-            if row[0] != _UPGRADABLE_SCHEMA_VERSION:
+            old_version = row[0]
+            if old_version not in (_UPGRADABLE_SCHEMA_VERSION, 5):
                 raise SchemaMismatch()
             # A view/index/trigger squatting on a v5 table name would make the
             # upgrade DDL fail mid-way; fail closed as a schema mismatch and
             # let the rollback discard anything already done.
             conflict = self.db.execute(
                 "SELECT name FROM sqlite_master WHERE type!='table' AND name IN "
-                "('collection_proposals','collection_approvals','collection_runs','provider_usage') "
+                "('collection_proposals','collection_approvals','collection_runs','provider_usage',"
+                "'collection_watermarks','collection_sync_locks') "
                 "LIMIT 1"
             ).fetchone()
             if conflict is not None:
                 raise SchemaMismatch()
-            for statement in _V5_TABLE_STATEMENTS:
+            if old_version == _UPGRADABLE_SCHEMA_VERSION:
+                for statement in _V5_TABLE_STATEMENTS:
+                    self.db.execute(statement)
+            for statement in _V6_TABLE_STATEMENTS:
                 self.db.execute(statement)
             cursor = self.db.execute(
                 "UPDATE schema_meta SET schema_version=? "
                 "WHERE singleton=1 AND schema_version=?",
-                (SCHEMA_VERSION, _UPGRADABLE_SCHEMA_VERSION),
+                (SCHEMA_VERSION, old_version),
             )
             if cursor.rowcount != 1:
                 raise SchemaMismatch()
@@ -3815,6 +3845,56 @@ class SourceRepository:
             return self._collection_approval_dict(row)
 
         return self._snapshot_read(read)
+
+    def get_collection_watermark(self, proposal_id: str) -> dict[str, Any] | None:
+        pid = self._proposal_id(proposal_id)
+        def read():
+            row = self.db.execute("SELECT * FROM collection_watermarks WHERE proposal_id=?", (pid,)).fetchone()
+            if row is None:
+                return None
+            value = dict(row)
+            if (not _is_int(value["approval_revision"]) or value["approval_revision"] < 1
+                    or (value["last_content_sha256"] is not None and not _SHA.fullmatch(value["last_content_sha256"]))):
+                raise InvariantViolation()
+            return value
+        return self._snapshot_read(read)
+
+    def set_collection_watermark(self, proposal_id: str, *, source_id: str, url: str,
+                                 approval_revision: int, status: str, checked_at_ms: int,
+                                 success_at_ms: int | None = None, content_sha256: str | None = None,
+                                 version_id: str | None = None, failure_reason: str | None = None) -> None:
+        pid = self._proposal_id(proposal_id)
+        clean_source = self._id(source_id)
+        clean_url = _validate_collection_url(url)
+        if not _is_int(approval_revision) or approval_revision < 1:
+            raise InvalidInput()
+        if not _is_int(checked_at_ms) or (success_at_ms is not None and not _is_int(success_at_ms)):
+            raise InvalidInput()
+        if version_id is not None:
+            version_id = self._id(version_id)
+        if failure_reason is not None:
+            failure_reason = _clean_safe_text(failure_reason, max_len=_COLLECTION_MAX_REASON)
+        if status not in ("success", "unchanged", "failed", "reapproval_required"):
+            raise InvalidInput()
+        if content_sha256 is not None and not _SHA.fullmatch(content_sha256):
+            raise InvalidInput()
+        def op():
+            prior = self.db.execute("SELECT last_success_at_ms,last_content_sha256,last_version_id FROM collection_watermarks WHERE proposal_id=?", (pid,)).fetchone()
+            self.db.execute("INSERT INTO collection_watermarks VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(proposal_id) DO UPDATE SET source_id=excluded.source_id,url=excluded.url,approval_revision=excluded.approval_revision,last_checked_at_ms=excluded.last_checked_at_ms,last_success_at_ms=COALESCE(excluded.last_success_at_ms,collection_watermarks.last_success_at_ms),last_content_sha256=COALESCE(excluded.last_content_sha256,collection_watermarks.last_content_sha256),last_version_id=COALESCE(excluded.last_version_id,collection_watermarks.last_version_id),last_status=excluded.last_status,last_failure_reason=excluded.last_failure_reason,updated_at_ms=excluded.updated_at_ms",
+                (pid, clean_source, clean_url, approval_revision, checked_at_ms, success_at_ms if success_at_ms is not None else (prior[0] if prior else None), content_sha256 if content_sha256 is not None else (prior[1] if prior else None), version_id if version_id is not None else (prior[2] if prior else None), status, failure_reason, checked_at_ms))
+        self._write("collection.watermark", {"proposal_id": pid, "status": status}, "wm-" + uuid.uuid4().hex, "local", op, subject_type="collection_proposal", subject_id=pid)
+
+    def collection_sync_lock(self, owner: str, *, ttl_ms: int = 300000) -> bool:
+        now = _now()
+        def op():
+            self.db.execute("DELETE FROM collection_sync_locks WHERE name='sync' AND expires_at_ms<=?", (now,))
+            cur = self.db.execute("INSERT OR IGNORE INTO collection_sync_locks VALUES('sync',?,?,?)", (owner, now, now + ttl_ms))
+            return cur.rowcount == 1
+        return self._write("collection.sync.lock", {"owner": owner}, "lock-" + uuid.uuid4().hex, "local", op, subject_type="collection_sync", subject_id="sync")
+
+    def release_collection_sync_lock(self, owner: str) -> None:
+        def op(): self.db.execute("DELETE FROM collection_sync_locks WHERE name='sync' AND owner=?", (owner,))
+        self._write("collection.sync.unlock", {"owner": owner}, "unlock-" + uuid.uuid4().hex, "local", op, subject_type="collection_sync", subject_id="sync")
 
     def mark_collection_reapproval(self, proposal_id: str, failure_reason: str, *,
                                    actor: str = "local", idempotency_key: str) -> dict[str, Any]:

@@ -1084,6 +1084,22 @@ def _h_collection_collect(args: argparse.Namespace) -> tuple[dict[str, Any], int
     return _run_collection(operation)
 
 
+def _h_collection_sync(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.key:
+        raise _CliError("invalid_args", "idempotency key is required")
+    def operation(service_module: Any) -> Any:
+        sync_sources = getattr(service_module, "sync", None)
+        if not callable(sync_sources):
+            raise _CliError("unsupported", "collection sync is not supported")
+        with _repo(args.db, initialize=not dry_run) as repository:
+            return sync_sources(repository, due_after_seconds=args.due_after_seconds,
+                max_items=args.max_items, dry_run=dry_run, run_id=args.run_id,
+                actor=DEFAULT_ACTOR, idempotency_key=args.key, config=args.config,
+                api_key=os.environ.get("TAVILY_API_KEY") or None)
+    return _run_collection(operation)
+
+
 def _h_collection_runs(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     with _repo(args.db, initialize=False) as repository:
         out = repository.list_collection_runs(proposal_id=args.proposal_id)
@@ -1135,6 +1151,7 @@ _HANDLERS = {
     "collection.approval": _h_collection_approval,
     "collection.approve-source": _h_collection_approve_source,
     "collection.collect": _h_collection_collect,
+    "collection.sync": _h_collection_sync,
     "collection.runs": _h_collection_runs,
     "collection.run": _h_collection_run,
 }
@@ -1367,6 +1384,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--key", default=None, metavar="KEY", help="idempotency key (required unless --dry-run)"
     )
     p.add_argument("--config", default=None, metavar="PATH", help="collection config JSON path")
+    p = collection_sub.add_parser("sync", help="run one bounded incremental sync")
+    p.add_argument("--due-after-seconds", type=int, default=3600)
+    p.add_argument("--max-items", type=int, default=10)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--key", default=None, metavar="KEY")
+    p.add_argument("--config", default=None, metavar="PATH")
     p = collection_sub.add_parser("runs", help="list collection run reports")
     p.add_argument("--proposal-id", dest="proposal_id", default=None)
     p = collection_sub.add_parser("run", help="show one collection run report")

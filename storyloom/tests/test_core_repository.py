@@ -1107,7 +1107,7 @@ class CoreRepositoryTests(unittest.TestCase):
         try:
             self.assertEqual(0, fresh.status()["generation"])
             # Schema v5 adds the collection proposals/approvals/runs/usage tables.
-            self.assertEqual(5, fresh.status()["schema_version"])
+            self.assertEqual(6, fresh.status()["schema_version"])
         finally:
             fresh.close()
 
@@ -1269,7 +1269,7 @@ class CoreRepositoryTests(unittest.TestCase):
         self.assertEqual(2, retried["version_order"])
 
     def test_schema_v4_initialized_with_new_tables(self):
-        self.assertEqual(5, self.r.status()["schema_version"])
+        self.assertEqual(6, self.r.status()["schema_version"])
         cols = {
             table: [r[1] for r in self.r.db.execute(f"PRAGMA table_info({table})").fetchall()]
             for table in ("source_contents", "source_anchors", "source_ingest_meta", "pipeline_runs")
