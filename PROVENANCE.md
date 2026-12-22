@@ -46,6 +46,17 @@ Implemented directly in this standalone repository on branch `feat/collection-p1
 
 These additions are offline-only in P1–P2: all tests inject transports, no real network/model calls are made, and real collection (P3) remains NOT_RUN and requires separate owner authorization. Fresh independent test/security verification is required for this branch before merge/push.
 
+### R3–R5 phase 1 offline integration (four local branches)
+
+Merged locally as four no-ff commits; this records implementation provenance only, not real-world acceptance:
+
+- R3 transport hardening: `direct_origin.py`, `firecrawl.py`, `tavily.py`, and real-transport tests.
+- R4 incremental scheduler: schema v6 watermarks and sync locks, v4/v5 upgrade, sync service/CLI, incremental tests.
+- R5 formal query and MCP: `formal_query.py`, `mcp_server.py`, and offline interface tests.
+- R5 model adapter: `model_provider.py` and provider contract tests.
+- Full offline suite: 285 tests OK (39.212s, exit code 0). No real network, model, content, production data, or host MCP integration was used.
+- Details and outstanding authorization boundaries: `docs/r3-r5-phase1-offline.md`.
+
 Copied documentation snapshot (public/sanitized documents under `docs/`; original internal reports remain authoritative for the source candidate provenance):
 
 - `docs/product-baseline-v1.1.md`

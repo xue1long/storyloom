@@ -9,7 +9,7 @@
 
 ## 范围与状态
 
-- 当前实现为本地离线工程候选（SQLite 单一事务权威，schema v5），不依赖第三方包，仅使用 Python 标准库与 `sqlite3`。
+- 当前实现为本地离线工程候选（SQLite 单一事务权威，schema v6），不依赖第三方包，仅使用 Python 标准库与 `sqlite3`。
 - V1.2 R1–R2 已补完：
   - **本地正文 ingest**：授权来源正文规范化、段落锚点 `p0001...`、`raw_retention=allowed|denied`（`denied` 不保存原文，仅保存摘要、锚点元数据与权利标记）。
   - **provider-neutral 离线 pipeline**：`Extract → Distill → Validate → 待审`，仅使用离线 fixture provider，不联网、不调用真实模型；dry-run 零写入、零候选合法、永不 approve、失败保留已完成阶段、幂等与 run 记录持久化。
@@ -20,7 +20,10 @@
   - `storyloom/collection/` 移植旧 `nml.py` 的 Firecrawl FX1（local-only `/v2/scrape`）、Tavily discover/extract、`direct_origin_fetch`、`manual_import` 适配层；不恢复旧文件库权威，采集结果统一经 `SourceRepository.ingest_text` 进入 SQLite 权威库。
   - schema v5 新增 `collection_proposals`、`collection_approvals`、`collection_runs`、`provider_usage`；v4 库在 `initialize=True` 时单事务升级到 v5（失败回滚、数据保留），只读打开 v4 报 `SchemaMismatch`。
   - 默认配置 `config/collection.example.json` 全部禁用；只有显式 `collection` 命令并配置本地 `config/collection.local.json`（gitignore）后才可能发起网络请求；测试全部注入 transport、不访问真实网络。真实联网采集（P3）仍 `NOT_RUN`，需另行授权。
-  - 真实模型/真实内容/人工审核/生产数据/R3–R5/FX2+ 外部集成未验证或未授权。详见 `docs/collection-offline-p1-p2.md`。
+  - R3 传输层加固覆盖超时、响应校验与重定向安全，默认仍禁用；没有真实网络调用。
+- **R4 增量同步离线实现**：schema v6 增加 `collection_watermarks` 与 `collection_sync_locks`，支持 v4/v5→v6 升级、水位、同步服务与 `collection sync` CLI；没有真实发现或调度运行。
+- **R5 离线接口**：新增 formal query、MCP server 与 model provider 适配器；没有真实模型/内容/审核/消费，也未接入宿主 MCP。
+- 阶段1范围和证据见 `docs/r3-r5-phase1-offline.md`；P3、R4 真实启用、R5 真实消费仍待单独授权。
 
 ## 独立验证
 
@@ -35,15 +38,17 @@
 
 | 文件 | 职责 |
 |---|---|
-| `storyloom/sqlite_source.py` | SQLite schema v5、单事务 Repository/UseCase：来源/授权/版本、Candidate、MaterialCard/Revision、审批绑定与撤销、权威查询、派生索引、事件与 doctor；正文 ingest/锚点/段落、pipeline run 持久化、`source_ingest_meta` marker 与触发器初始化/运行期校验；采集提案/审批/运行/额度记录与 v4→v5 升级 |
+| `storyloom/sqlite_source.py` | SQLite schema v6、单事务 Repository/UseCase：来源/授权/版本、Candidate、MaterialCard/Revision、审批绑定与撤销、权威查询、派生索引、事件与 doctor；正文 ingest/锚点/段落、pipeline run 持久化、`source_ingest_meta` marker 与触发器初始化/运行期校验；采集提案/审批/运行/额度记录、水位/同步锁与 v4/v5→v6 升级 |
 | `storyloom/nml_cli.py` | 统一安全 CLI：JSON 输出、错误分类与退出码、只读命令不建库、成功响应去除宿主绝对路径；含 `source ingest/anchors/paragraphs`、`pipeline run/show/list`、`collection discover/proposals/proposal/approval/approve-source/collect/runs/run` |
 | `storyloom/pipeline.py` | provider-neutral 离线 `Extract → Distill → Validate → 待审` 编排：离线 fixture provider、dry-run 零写入、零候选合法、永不 approve、失败保留已完成阶段、幂等与 run 报告 |
 | `storyloom/quality.py` | 确定性 G01–G06 门禁与 Q01–Q06 审阅准备/建议、指纹与近似提示；只给建议，不产生批准 |
 | `storyloom/collection/` | 离线采集适配层：`config.py`（统一配置、默认禁用）、`firecrawl.py`（FX1 校验/解析/重试/transport）、`direct_origin.py`（URL/私网拦截、无重定向抓取、HTML 转文本）、`tavily.py`（discover/extract）、`service.py`（提案/审批/采集编排、额度、失败重审批、安全运行报告） |
+| `storyloom/formal_query.py` / `storyloom/mcp_server.py` | R5 formal query 接口与可独立启动的 MCP server；离线工具列表/初始化接口 |
+| `storyloom/model_provider.py` | R5 provider-neutral 模型适配接口；本阶段不调用真实模型 |
 | `storyloom/migration.py` | 显式只读旧数据迁移：预检/拒绝/歧义报告、dry-run、单事务导入与迁移前备份 |
 | `storyloom/backup.py` | SQLite 一致性备份、校验与显式恢复辅助 |
 | `storyloom/source_cli.py` | Source 切片小型 CLI（步骤2 兼容入口） |
-| `storyloom/tests/` | 8 个测试模块：`test_sqlite_source_slice.py`、`test_core_repository.py`、`test_nml_cli.py`、`test_migration_backup.py`、`test_pipeline.py`、`test_collection_adapters.py`、`test_collection_repository.py`、`test_collection_service.py`；合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份 P0 样本） |
+| `storyloom/tests/` | 当前 13 个测试模块，含 collection 真实传输/增量同步、formal query、MCP 与 model provider；测试模块包括：`test_sqlite_source_slice.py`、`test_core_repository.py`、`test_nml_cli.py`、`test_migration_backup.py`、`test_pipeline.py`、`test_collection_adapters.py`、`test_collection_repository.py`、`test_collection_service.py`；合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份 P0 样本） |
 
 ## 快速开始
 
@@ -122,7 +127,7 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup
 python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 ```
 
-拆仓后本独立仓库实际运行结果（2026-12-22，采集 P1–P2 全离线恢复后）：**Ran 220 tests in 27.073s — OK**（退出码 0）。覆盖 8 个测试模块（Source 切片、Core 仓库、CLI、迁移/备份、离线 pipeline/quality、采集适配器、采集 Repository、采集 service/CLI 端到端）及合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份明确合成 P0 样本）。此前的拆仓基线为 127 tests OK（源仓库同候选全量 164 tests 含不迁移的 legacy `test_nml.py` 37 项），详见 `docs/collection-offline-p1-p2.md`。验证结果以本仓库最终测试记录与提交为准；已冻结的产品/测试/安全历史证据见 `docs/`。
+阶段1集成全量实测（2026-12-22）：**Ran 285 tests in 39.212s — OK**（退出码 0）。覆盖基础仓库、采集传输与增量同步、formal query、MCP、model provider 等测试；细节见 `docs/r3-r5-phase1-offline.md`。此前 P1–P2 离线恢复记录为 220 tests OK。
 
 ## 目录
 
@@ -146,7 +151,8 @@ storyloom/                      # 本独立仓库根目录
 │   ├── security-recheck-dd5eb6e.md
 │   ├── delivery-report-v1.1.md
 │   ├── development-report-v1.2-r1r2.md
-│   └── collection-offline-p1-p2.md
+│   ├── collection-offline-p1-p2.md
+│   └── r3-r5-phase1-offline.md
 └── storyloom/
     ├── __init__.py
     ├── sqlite_source.py
