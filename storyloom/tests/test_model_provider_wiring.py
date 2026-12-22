@@ -113,6 +113,41 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(provider.records[0].prompt_version, "test-v1")
         self.assertEqual(provider.records[0].usage["total_tokens"], 9)
 
+    def test_default_opener_ignores_environment_proxy(self):
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, count):
+                return json.dumps({"choices":[{"message":{"content":"{\"cards\":[]}"}}]}).encode()[:count]
+        class DirectOpener:
+            calls = 0
+            def open(self, request, timeout):
+                self.calls += 1
+                return Response()
+        direct = DirectOpener()
+        proxy_env = {
+            "HTTP_PROXY": "http://dummy-proxy.invalid:8123",
+            "HTTPS_PROXY": "http://dummy-proxy.invalid:8123",
+            "ALL_PROXY": "http://dummy-proxy.invalid:8123",
+            "http_proxy": "http://dummy-proxy.invalid:8123",
+            "https_proxy": "http://dummy-proxy.invalid:8123",
+            "all_proxy": "http://dummy-proxy.invalid:8123",
+        }
+        with mock.patch.dict(os.environ, proxy_env):
+            with mock.patch("storyloom.model_provider.urllib.request.build_opener", return_value=direct) as build:
+                transport = OpenAIChatCompletionsTransport()
+                self.assertEqual(transport(task="distill", payload={}, api_key="dummy-key",
+                    base_url="https://example.invalid/v1", model="dummy", prompt_version="v1",
+                    timeout=1)["cards"], [])
+        self.assertEqual(direct.calls, 1)
+        handlers = build.call_args.args
+        self.assertGreaterEqual(len(handlers), 2)
+        proxy_handlers = [h for h in handlers if isinstance(h, __import__("urllib.request", fromlist=["ProxyHandler"]).ProxyHandler)]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {})
+        self.assertTrue(any(isinstance(h, __import__("urllib.request", fromlist=["HTTPRedirectHandler"]).HTTPRedirectHandler) for h in handlers))
+
     def test_bad_output_and_http_classification_safe(self):
         class Response:
             status = 200

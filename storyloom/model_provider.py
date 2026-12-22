@@ -4,7 +4,8 @@ import hashlib, json, math, os, re, time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+import urllib.request
+from urllib.request import Request, HTTPRedirectHandler
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -125,7 +126,10 @@ class _NoRedirect(HTTPRedirectHandler):
 class OpenAIChatCompletionsTransport:
     """Bounded HTTPS urllib transport; tests should inject a fake opener/transport."""
     def __init__(self, *, opener=None):
-        self.opener = opener or build_opener(_NoRedirect())
+        # An empty ProxyHandler map disables urllib's implicit HTTP(S)_PROXY lookup.
+        self.opener = opener if opener is not None else urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect()
+        )
 
     def __call__(self, *, task, payload, api_key, base_url, model, prompt_version, timeout, max_output_bytes=1_000_000, max_output_tokens=4096, temperature=0.2):
         system = ("Storyloom " + task + " contract. Prompt version: " + prompt_version + ". "
