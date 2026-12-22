@@ -219,8 +219,25 @@ def _response_header_values(headers: Any) -> tuple[str, str | None]:
 
 
 def _default_transport(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[int, str, Any, bytes]:
+    host = urllib.parse.urlsplit(url).hostname
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = {item[4][0] for item in infos}
+        if not addresses:
+            raise DirectOriginError("dns_error")
+        for address in addresses:
+            ip = ipaddress.ip_address(address.split("%", 1)[0])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+                raise DirectOriginError("blocked")
+    except DirectOriginError:
+        raise
+    except Exception:
+        raise DirectOriginError("dns_error") from None
     req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_NoRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as response:
             status = getattr(response, "status", 200)
@@ -241,6 +258,8 @@ def _default_transport(url: str, headers: dict[str, str], timeout: float, max_by
     except (socket.timeout, TimeoutError):
         raise DirectOriginError("timeout") from None
     except OSError:
+        raise DirectOriginError("network_error") from None
+    except Exception:
         raise DirectOriginError("network_error") from None
 
 
