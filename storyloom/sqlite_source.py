@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _UPGRADABLE_SCHEMA_VERSION = 4
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -183,6 +183,28 @@ _V5_TABLE_STATEMENTS = (
   credits INTEGER NOT NULL CHECK(credits>=0),
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY(provider, period)
+);""",
+)
+
+_V6_TABLE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS collection_watermarks(
+  proposal_id TEXT PRIMARY KEY REFERENCES collection_proposals(proposal_id),
+  source_id TEXT NOT NULL,
+  url TEXT NOT NULL CHECK(length(url) BETWEEN 1 AND 2048),
+  approval_revision INTEGER NOT NULL CHECK(approval_revision>0),
+  last_checked_at_ms INTEGER NOT NULL,
+  last_success_at_ms INTEGER,
+  last_content_sha256 TEXT CHECK(last_content_sha256 IS NULL OR (length(last_content_sha256)=71 AND substr(last_content_sha256,1,7)='sha256:')),
+  last_version_id TEXT,
+  last_status TEXT NOT NULL CHECK(last_status IN ('success','unchanged','failed','reapproval_required')),
+  last_failure_reason TEXT,
+  updated_at_ms INTEGER NOT NULL
+);""",
+    """CREATE TABLE IF NOT EXISTS collection_sync_locks(
+  name TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  acquired_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>acquired_at_ms)
 );""",
 )
 
@@ -363,7 +385,7 @@ BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
 CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_replace BEFORE INSERT ON source_ingest_meta
 WHEN EXISTS(SELECT 1 FROM source_ingest_meta WHERE source_id=NEW.source_id AND version_id=NEW.version_id)
 BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
-""" + "\n".join(_V5_TABLE_STATEMENTS) + "\n"
+""" + "\n".join(_V5_TABLE_STATEMENTS + _V6_TABLE_STATEMENTS) + "\n"
 
 _INDEX_DDL = """
 CREATE TABLE IF NOT EXISTS index_meta(
@@ -402,6 +424,8 @@ _REQUIRED_TABLE_COLUMNS = {
     "collection_approvals": ["proposal_id", "source_id", "approval_revision", "collection_path", "access", "processing", "raw_retention", "rights_basis", "reviewer", "state", "failure_reason", "approved_at_ms", "updated_at_ms"],
     "collection_runs": ["run_id", "command", "proposal_id", "collection_path", "provider", "execution_mode", "upstream_version", "status", "target_status", "failure_reason", "warnings_json", "report_json", "report_sha256", "created_at_ms"],
     "provider_usage": ["provider", "period", "credits", "updated_at_ms"],
+    "collection_watermarks": ["proposal_id", "source_id", "url", "approval_revision", "last_checked_at_ms", "last_success_at_ms", "last_content_sha256", "last_version_id", "last_status", "last_failure_reason", "updated_at_ms"],
+    "collection_sync_locks": ["name", "owner", "acquired_at_ms", "expires_at_ms"],
 }
 # Schema v4 and v5 share the same protection triggers; v4 databases are
 # validated against this tuple before any upgrade DDL runs.
@@ -820,7 +844,7 @@ class SourceRepository:
                     if initialize:
                         self.db.execute("PRAGMA journal_mode=WAL")
                         self.db.execute("PRAGMA synchronous=FULL")
-                elif row[0] == _UPGRADABLE_SCHEMA_VERSION and initialize:
+                elif row[0] in (_UPGRADABLE_SCHEMA_VERSION, 5) and initialize:
                     # v4 -> v5: validate the v4 protection triggers first,
                     # then create the collection tables and bump the version
                     # in one atomic transaction.  Read-only opens of v4 (or
@@ -939,7 +963,7 @@ class SourceRepository:
                 self._validate_required_triggers()
                 self.db.execute("COMMIT")
                 return
-            if row[0] != _UPGRADABLE_SCHEMA_VERSION:
+            if row[0] not in (_UPGRADABLE_SCHEMA_VERSION, 5):
                 raise SchemaMismatch()
             # A view/index/trigger squatting on a v5 table name would make the
             # upgrade DDL fail mid-way; fail closed as a schema mismatch and
@@ -951,7 +975,10 @@ class SourceRepository:
             ).fetchone()
             if conflict is not None:
                 raise SchemaMismatch()
-            for statement in _V5_TABLE_STATEMENTS:
+            if row[0] == _UPGRADABLE_SCHEMA_VERSION:
+                for statement in _V5_TABLE_STATEMENTS:
+                    self.db.execute(statement)
+            for statement in _V6_TABLE_STATEMENTS:
                 self.db.execute(statement)
             cursor = self.db.execute(
                 "UPDATE schema_meta SET schema_version=? "
