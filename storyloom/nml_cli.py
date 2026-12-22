@@ -1008,6 +1008,51 @@ def _h_collection_discover(args: argparse.Namespace) -> tuple[dict[str, Any], in
     return _run_collection(operation)
 
 
+def _h_collection_propose(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if not isinstance(args.key, str) or not args.key.strip():
+        raise _CliError("invalid_args", "idempotency key is required")
+    if not isinstance(args.title, str) or not args.title.strip():
+        raise _CliError("invalid_args", "title is required")
+    try:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(args.url)
+        domain = parsed.hostname
+        if (parsed.scheme.lower() != "https" or not domain or parsed.username is not None
+                or parsed.password is not None or parsed.fragment):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        raise _CliError("invalid_input", "invalid collection URL") from None
+    try:
+        import math
+        score = None if args.score is None else float(args.score)
+        if score is not None and not math.isfinite(score):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise _CliError("invalid_args", "invalid score") from None
+    from .collection.tavily import proposal_id_for_url
+    try:
+        with _repo(args.db, initialize=True) as repository:
+            proposal_id = proposal_id_for_url(args.url)
+            already_present = False
+            try:
+                repository.get_collection_proposal(proposal_id)
+                already_present = True
+            except _sqlite_source.NotFound:
+                pass
+            out = repository.create_collection_proposal(
+                proposal_id, args.url, args.title, args.snippet or "",
+                domain, score, args.provider, actor=DEFAULT_ACTOR,
+                idempotency_key=args.key,
+            )
+            if already_present:
+                out["existing"] = True
+    except Exception as exc:
+        if isinstance(exc, (_sqlite_source.InvalidInput, _sqlite_source.Conflict)):
+            raise _CliError(getattr(exc, "code", "invalid_input"), "invalid collection proposal") from None
+        raise
+    return _ok(out)
+
+
 def _h_collection_proposals(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     with _repo(args.db, initialize=False) as repository:
         out = repository.list_collection_proposals()
@@ -1146,6 +1191,7 @@ _HANDLERS = {
     "backup": _h_backup,
     "backup-verify": _h_backup_verify,
     "collection.discover": _h_collection_discover,
+    "collection.propose": _h_collection_propose,
     "collection.proposals": _h_collection_proposals,
     "collection.proposal": _h_collection_proposal,
     "collection.approval": _h_collection_approval,
@@ -1342,6 +1388,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--key", default=None, metavar="KEY", help="idempotency key (required unless --dry-run)"
     )
     p.add_argument("--config", default=None, metavar="PATH", help="collection config JSON path")
+    p = collection_sub.add_parser("propose", help="register one explicit page proposal locally")
+    p.add_argument("url")
+    p.add_argument("--title", required=True, metavar="TITLE")
+    p.add_argument("--snippet", default="", metavar="TEXT")
+    p.add_argument("--provider", default="explicit", metavar="PROVIDER")
+    p.add_argument("--score", default=None, metavar="FLOAT")
+    p.add_argument("--key", default=None, metavar="KEY")
     collection_sub.add_parser("proposals", help="list collection proposals")
     p = collection_sub.add_parser("proposal", help="show one collection proposal")
     p.add_argument("proposal_id")
