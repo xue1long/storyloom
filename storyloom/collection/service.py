@@ -20,6 +20,7 @@ import math
 import os
 import re
 import stat
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +36,7 @@ from .direct_origin import DirectOriginError, direct_origin_fetch
 from .firecrawl import FirecrawlError, firecrawl_effective_max_bytes, firecrawl_fetch
 from .tavily import TavilyError, extract as tavily_extract, search as tavily_search
 
-__all__ = ["CollectionError", "discover", "approve_source", "collect"]
+__all__ = ["CollectionError", "discover", "approve_source", "collect", "sync"]
 
 MANUAL_IMPORT_MAX_BYTES = 2_000_000
 DIRECT_ORIGIN_TIMEOUT = 15.0
@@ -756,6 +757,10 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
             repo, effective_run_id, approval["proposal_id"], path, provider,
             execution_mode, reason, [], actor=actor, idempotency_key=key,
         )
+        try:
+            repo.set_collection_watermark(approval["proposal_id"], source_id=approval["source_id"], url=approval["url"], approval_revision=approval["approval_revision"], status="failed", checked_at_ms=int(time.time()*1000), failure_reason=reason)
+        except Exception:
+            pass
         raise CollectionError(reason) from None
     except NMLError:
         raise
@@ -768,6 +773,7 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
         raise CollectionError(reason) from None
 
     text = fetched["text"]
+    content_sha256 = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
     provider = fetched.get("provider") or provider
     if provider not in ("firecrawl", "tavily", "direct_origin", "manual"):
         provider = _PROVIDER_BY_PATH[path]
@@ -787,6 +793,8 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
 
     try:
         with repo.transaction():
+            previous_watermark = repo.get_collection_watermark(approval["proposal_id"])
+            unchanged = bool(previous_watermark and previous_watermark.get("last_content_sha256") == content_sha256)
             ingest_result = repo.ingest_text(
                 approval["source_id"],
                 version_id,
@@ -829,6 +837,7 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
                 effective_run_id, report, actor=actor,
                 idempotency_key=_subkey(key, "run"),
             )
+            repo.set_collection_watermark(approval["proposal_id"], source_id=approval["source_id"], url=approval["url"], approval_revision=approval["approval_revision"], status="unchanged" if unchanged else "success", checked_at_ms=int(time.time()*1000), success_at_ms=int(time.time()*1000), content_sha256=content_sha256, version_id=version_id)
     except NMLError:
         reason = "ingest_failed"
         _record_collect_failure(
@@ -845,7 +854,7 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
         raise CollectionError(reason) from None
 
     result = {
-        "status": "success",
+        "status": "unchanged" if unchanged else "success",
         "proposal_id": approval["proposal_id"],
         "source_id": approval["source_id"],
         "version_id": version_id,
@@ -862,3 +871,58 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
     if isinstance(ingest_result, dict):
         result["existing"] = bool(ingest_result.get("existing"))
     return result
+
+
+def sync(repo: Any, *, due_after_seconds: int = 3600, max_items: int = 10,
+         dry_run: bool = False, run_id: str | None = None, actor: str = "local",
+         idempotency_key: str | None = None, config: Any = None, api_key: Any = None,
+         transport: Any = None, budget_seconds: float = 300.0) -> dict[str, Any]:
+    """Run a bounded one-shot sync over explicitly approved eligible proposals."""
+    if isinstance(due_after_seconds, bool) or not isinstance(due_after_seconds, int) or due_after_seconds < 0:
+        raise CollectionError("invalid_due_after")
+    if isinstance(max_items, bool) or not isinstance(max_items, int):
+        raise CollectionError("invalid_max_items")
+    limit = max(1, min(50, max_items))
+    now = int(time.time() * 1000)
+    threshold = now - due_after_seconds * 1000
+    pending = []
+    blocked = 0
+    for proposal in repo.list_collection_proposals():
+        try:
+            approval = repo.get_collection_approval(proposal["proposal_id"])
+        except NMLError:
+            continue
+        if (approval.get("state") != "approved" or approval.get("access") != "allowed"
+                or approval.get("processing") != "allowed" or approval.get("raw_retention") not in ("allowed", "denied")
+                or not isinstance(approval.get("rights_basis"), str) or not approval["rights_basis"].strip()):
+            blocked += 1
+            continue
+        watermark = repo.get_collection_watermark(proposal["proposal_id"])
+        if watermark is None or watermark["last_checked_at_ms"] <= threshold:
+            pending.append(proposal["proposal_id"])
+    selected = pending[:limit]
+    if dry_run:
+        return {"status": "dry_run", "planned": len(selected), "eligible": len(pending), "blocked": blocked, "proposal_ids": selected, "network_calls": 0}
+    if not idempotency_key:
+        raise CollectionError("key_required")
+    owner = run_id or uuid.uuid4().hex
+    if not repo.collection_sync_lock(owner):
+        return {"status": "blocked", "reason": "sync_locked", "planned": len(selected), "succeeded": 0, "failed": 0}
+    started = time.monotonic()
+    results = []
+    try:
+        for index, pid in enumerate(selected):
+            if time.monotonic() - started >= budget_seconds:
+                results.append({"proposal_id": pid, "status": "failed", "reason": "budget_exhausted"})
+                break
+            try:
+                item = collect(repo, pid, config=config, run_id=f"{owner}.{index}", actor=actor,
+                               idempotency_key=f"{idempotency_key}.{index}", api_key=api_key, transport=transport)
+                results.append({"proposal_id": pid, "status": item["status"]})
+            except CollectionError as exc:
+                results.append({"proposal_id": pid, "status": "failed", "reason": exc.reason})
+    finally:
+        repo.release_collection_sync_lock(owner)
+    succeeded = sum(1 for item in results if item["status"] in ("success", "unchanged"))
+    failed = len(results) - succeeded
+    return {"status": "success" if failed == 0 else ("partial" if succeeded else "failed"), "planned": len(selected), "succeeded": succeeded, "failed": failed, "blocked": blocked, "results": results}

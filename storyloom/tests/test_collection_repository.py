@@ -224,10 +224,10 @@ class SchemaAndMigrationTests(_RepoTestCase):
 
     def test_new_database_has_v5_schema_and_doctor_ok(self):
         self.r = self.open_repo()
-        self.assertEqual(5, SCHEMA_VERSION)
-        self.assertEqual(5, _schema_version(self.db))
+        self.assertEqual(6, SCHEMA_VERSION)
+        self.assertEqual(6, _schema_version(self.db))
         status = self.r.status()
-        self.assertEqual(5, status["schema_version"])
+        self.assertEqual(6, status["schema_version"])
         self.assertEqual(0, status["generation"])
         tables = _tables(self.db)
         for table in COLLECTION_TABLES:
@@ -239,7 +239,7 @@ class SchemaAndMigrationTests(_RepoTestCase):
         doctor = self.r.doctor()
         self.assertTrue(doctor["ok"], doctor)
         self.assertEqual([], doctor["issues"])
-        self.assertEqual(5, doctor["schema_version"])
+        self.assertEqual(6, doctor["schema_version"])
 
     def test_read_only_open_supports_all_collection_reads(self):
         self.r = self.open_repo()
@@ -251,7 +251,7 @@ class SchemaAndMigrationTests(_RepoTestCase):
         events = self.event_count()
 
         ro = self.open_repo(initialize=False)
-        self.assertEqual(5, ro.status()["schema_version"])
+        self.assertEqual(6, ro.status()["schema_version"])
         self.assertTrue(ro.doctor()["ok"], ro.doctor())
         self.assertEqual("PROP-abc123", ro.get_collection_proposal("PROP-abc123")["proposal_id"])
         self.assertEqual(["PROP-abc123"], [p["proposal_id"] for p in ro.list_collection_proposals()])
@@ -275,8 +275,8 @@ class SchemaAndMigrationTests(_RepoTestCase):
         self.assertFalse(set(COLLECTION_TABLES) & _tables(self.db))
 
         repo = self.open_repo()
-        self.assertEqual(5, repo.status()["schema_version"])
-        self.assertEqual(5, _schema_version(self.db))
+        self.assertEqual(6, repo.status()["schema_version"])
+        self.assertEqual(6, _schema_version(self.db))
         self.assertTrue(set(COLLECTION_TABLES) <= _tables(self.db))
         self.assertTrue(repo.doctor()["ok"], repo.doctor())
 
@@ -307,11 +307,11 @@ class SchemaAndMigrationTests(_RepoTestCase):
 
         # Read-only open of the upgraded db works and a v5->v5 reopen is idempotent.
         ro = self.open_repo(initialize=False)
-        self.assertEqual(5, ro.status()["schema_version"])
+        self.assertEqual(6, ro.status()["schema_version"])
         self.assertEqual("approved", ro.get_collection_approval("PROP-abc123")["state"])
         repo.close()
         reopened = self.open_repo(initialize=True)
-        self.assertEqual(5, reopened.status()["schema_version"])
+        self.assertEqual(6, reopened.status()["schema_version"])
         self.assertTrue(reopened.doctor()["ok"], reopened.doctor())
 
     def test_v4_upgrade_missing_trigger_fails_without_changes(self):
@@ -382,7 +382,7 @@ class SchemaAndMigrationTests(_RepoTestCase):
         self.assertEqual(4, _schema_version(self.db))
         self.assertFalse(set(COLLECTION_TABLES) & _tables(self.db))
 
-        for version in (99, 3, 6):
+        for version in (99, 3, 5):
             con = sqlite3.connect(str(self.db))
             try:
                 con.execute("UPDATE schema_meta SET schema_version=? WHERE singleton=1", (version,))
