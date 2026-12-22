@@ -3,37 +3,57 @@
 - Project name: 叙事织库 / Storyloom
 - Repository creation date: 2026-12-22
 - Source repository: `https://github.com/xue1long/screenwriting-skills`
-- Source functional candidate commit (validated): `0e4eedbd2e60562abc94c4d9217e0974a0905800`
+- Source functional candidate commit (current sync baseline, validated): `dd5eb6ee119d8f89a1bc977d1f9183ddc34e0c3f`
+- Previous source functional candidate commit (initial import baseline, retained as history): `0e4eedbd2e60562abc94c4d9217e0974a0905800`
 - Source docs naming commit: `7b0a27fca6c14ed4fb1549fd9ee3f2fcc27b588a`
 
 ## What was imported
 
-The following new-architecture modules were copied from the source candidate and have the package name changed from `novel_material_library` to `storyloom` (imports, test expectations and references adjusted accordingly; no functional logic was intentionally changed):
+The following new-architecture modules were copied from the source candidate and have the package name changed from `novel_material_library` to `storyloom` (imports, test expectations and references adjusted accordingly; no functional logic was intentionally changed).
 
-- `storyloom/sqlite_source.py`
-- `storyloom/nml_cli.py`
+### Initial import (source candidate 0e4eedb)
+
+- `storyloom/sqlite_source.py` (updated by the dd5eb6e sync)
+- `storyloom/nml_cli.py` (updated by the dd5eb6e sync)
 - `storyloom/migration.py`
 - `storyloom/backup.py`
-- `storyloom/tests/test_sqlite_source_slice.py`
-- `storyloom/tests/test_core_repository.py`
-- `storyloom/tests/test_nml_cli.py`
+- `storyloom/source_cli.py`
+- `storyloom/tests/test_sqlite_source_slice.py` (updated by the dd5eb6e sync)
+- `storyloom/tests/test_core_repository.py` (updated by the dd5eb6e sync)
+- `storyloom/tests/test_nml_cli.py` (updated by the dd5eb6e sync)
 - `storyloom/tests/test_migration_backup.py`
 
-Historical legacy implementation (`novel_material_library/nml.py`, `source_cli.py`, old `test_nml.py`), old reports and original evidence remain in the source repository/archive; they are not part of this standalone repository runtime path.
+### V1.2 R1–R2 sync (source candidate dd5eb6e)
 
-Copied documentation snapshot (original content, renamed filenames under `docs/`):
+Same package rename rule (`novel_material_library` → `storyloom`); no functional logic changed:
+
+- Updated: `storyloom/sqlite_source.py`, `storyloom/nml_cli.py`, `storyloom/tests/test_sqlite_source_slice.py`, `storyloom/tests/test_core_repository.py`, `storyloom/tests/test_nml_cli.py`
+- Newly imported: `storyloom/pipeline.py`, `storyloom/quality.py`, `storyloom/tests/test_pipeline.py`, `storyloom/tests/fixtures/pipeline_p0_samples.json` (5 clearly synthetic P0 samples: M02, M04, M05, M06, M11)
+- Unchanged by the candidate and kept as-is: `storyloom/migration.py`, `storyloom/backup.py`, `storyloom/source_cli.py`, `storyloom/tests/test_migration_backup.py`, `storyloom/tests/__init__.py`
+
+Historical legacy implementation (`novel_material_library/nml.py`, old `test_nml.py`), source `config/`, `prompts/`, source directory README, old reports and original evidence remain in the source repository/archive; they are not part of this standalone repository runtime path.
+
+Copied documentation snapshot (public/sanitized documents under `docs/`; original internal reports remain authoritative for the source candidate provenance):
 
 - `docs/product-baseline-v1.1.md`
 - `docs/architecture-root-cause-v1.0.md`
 - `docs/transaction-schema-contract-v1.0.md`
-- `docs/testing-recheck-0e4eedb.md`
-- `docs/security-recheck-0e4eedb.md`
-- `docs/delivery-report-v1.0.md`
 - `docs/naming-record-v1.0.md`
+- `docs/testing-recheck-0e4eedb.md` (historical, candidate 0e4eedb)
+- `docs/security-recheck-0e4eedb.md` (historical, candidate 0e4eedb)
+- `docs/delivery-report-v1.0.md` (historical, candidate 0e4eedb)
+- `docs/delivery-report-v1.1.md` (new, candidate dd5eb6e)
+- `docs/testing-recheck-dd5eb6e.md` (new, candidate dd5eb6e)
+- `docs/security-recheck-dd5eb6e.md` (new, candidate dd5eb6e)
+- `docs/development-report-v1.2-r1r2.md` (new, candidate dd5eb6e)
 
 ## Verification provenance
 
-- Test department targeted recheck on candidate `0e4eedb`: F-01 50/50, F-02 16/16, F-03 56/56 PASS; four new-architecture modules 65/65 OK.
-- Security department targeted recheck: PASS (static/in-scope), 102 tests OK on source candidate.
-- After standalone repository creation/package rename, run the complete repository test suite (`python -B -m unittest discover -s storyloom/tests -p "test_*.py"`); record results in the initial commit/report.
-- Original evidence reports remain authoritative for the source candidate provenance; any behavior-changing change in this new repository requires fresh verification.
+- Independent verification for the current sync baseline is anchored on the test and security department final PASS for source candidate `dd5eb6e`:
+  - Test department final recheck: PASS (engineering/offline scope); G6 doctor/trigger probes 949/949 PASS; F-01/F-02/F-03 and write-gate probes 181/181 PASS; full unittest 164/164 OK on the source repository (exit code 0).
+  - Security department final recheck: PASS (static/in-scope); doctor trigger diagnostic, equivalent definition compatibility, read-only non-repair, Repository init/runtime trigger gates and marker/manifest/approval/query invariants all passed; full 164 tests OK.
+  - Developer self-test on the source candidate: 164 tests OK (65.801s).
+- Fix evolution on the path to `dd5eb6e` (historical failures retained, not overwritten): `72981f6` (initial V1.2 R1–R2 candidate; test FAIL, security corrected PASS) → `ed3f98b` (test FAIL, security stage FAIL) → `6603503` (test PASS, security stage FAIL) → `0b3dd5b` (test PASS, security stage FAIL) → `ea6eb2b` (test FAIL, security PASS) → `dd5eb6e` (test PASS, security PASS). Each historical conclusion remains bound to its candidate; final judgment uses the `dd5eb6e` reports.
+- The previously imported candidate `0e4eedb` keeps its historical verification records (`docs/testing-recheck-0e4eedb.md`, `docs/security-recheck-0e4eedb.md`, `docs/delivery-report-v1.0.md`).
+- After the repository split, tests must be re-run in this standalone repository; results are governed by this repository's own test record and commit. Recorded standalone run (2026-12-22): `python -B -m unittest discover -s storyloom/tests -p "test_*.py"` → `Ran 127 tests in 44.967s`, `OK`, exit code 0. The source total of 164 tests includes the legacy `test_nml.py` (37 tests) and the source package test `__init__` layout; those legacy tests are not migrated here.
+- Any behavior-changing change in this new repository requires fresh verification.

@@ -730,7 +730,15 @@ class CoreRepositoryTests(unittest.TestCase):
         self.setup_source("src-x", "v1", "Source X")
         self.r.version("src-x", "v2", "ref2", _sha("x2"), idempotency_key="x2")
         self.r.version("src-x", "v3", "ref3", _sha("x3"), idempotency_key="x3")
+        # The ingest-marker delete guard normally blocks this cascade; drop it
+        # in this tamper test to create the version-sequence gap, then restore
+        # the exact trigger definition so normal reads remain available.
+        self.r.db.execute("DROP TRIGGER source_ingest_meta_no_delete")
         self.r.db.execute("DELETE FROM source_versions WHERE source_id='src-x' AND version_id='v2'")
+        self.r.db.execute(
+            "CREATE TRIGGER source_ingest_meta_no_delete BEFORE DELETE ON source_ingest_meta "
+            "BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END"
+        )
         gen = self.r.status()["generation"]
         doctor = self.r.doctor()
         self.assertFalse(doctor["ok"])
@@ -1098,9 +1106,201 @@ class CoreRepositoryTests(unittest.TestCase):
         fresh = SourceRepository(empty)
         try:
             self.assertEqual(0, fresh.status()["generation"])
-            self.assertEqual(2, fresh.status()["schema_version"])
+            # Schema v4 adds source_contents, source_anchors, source_ingest_meta and pipeline_runs.
+            self.assertEqual(4, fresh.status()["schema_version"])
         finally:
             fresh.close()
+
+    # ------------------------------------------------- V1.2 R1/R2 ingest/pipeline
+    def test_ingested_source_card_evidence_and_fail_closed(self):
+        self.setup_source("src-1", None, "Source 1")
+        ingested = self.r.ingest_text(
+            "src-1", "v-in", "Para A.\n\nPara B.", idempotency_key=self.key("ing")
+        )
+        self.assertTrue(ingested["raw_retained"])
+        self.assertEqual(2, len(ingested["anchors"]))
+        cand = self.r.create_candidate(
+            "c-in", "src-1", "v-in",
+            {"summary": "s", "evidence": [
+                {"source_id": "src-1", "version_id": "v-in", "anchor": "p0002"}
+            ]},
+            idempotency_key=self.key("c"),
+        )
+        self.assertEqual("p0002", cand["evidence"][0]["locator"])
+        self.assertEqual(ingested["content_sha256"], cand["evidence"][0]["evidence_sha256"])
+        content = _content(
+            source_id="src-1", version_id="v-in",
+            evidence=[{"source_id": "src-1", "version_id": "v-in", "anchor": "p0002"}],
+        )
+        self.r.create_card("m-in", "c-in", content, idempotency_key=self.key("m"))
+        self.r.approve("m-in", 1, idempotency_key=self.key("a"))
+        self.assertEqual(["m-in"], [c["card_id"] for c in self.r.search_eligible(actor="local")])
+        self.assertTrue(self.r.doctor()["ok"], self.r.doctor())
+        with self.assertRaises(InvalidInput):
+            self.r.create_card(
+                "m-bad", "c-in",
+                _content(
+                    source_id="src-1", version_id="v-in",
+                    evidence=[{"source_id": "src-1", "version_id": "v-in", "anchor": "p0003"}],
+                ),
+                idempotency_key=self.key("bad"),
+            )
+
+        # Deleting registered anchors makes an ingested version fail closed in
+        # queries (it must not silently fall back to metadata-only behaviour).
+        self.r.db.execute(
+            "DELETE FROM source_anchors WHERE source_id='src-1' AND version_id='v-in'"
+        )
+        with self.assertRaises(InvariantViolation):
+            self.r.search_eligible(actor="local")
+        report = self.r.search_report(actor="local")
+        self.assertEqual("blocked", report["status"])
+        self.assertEqual([], report["cards"])
+        self.assertEqual("invariant_violation", report["reason"])
+        doctor = self.r.doctor()
+        self.assertFalse(doctor["ok"])
+        self.assertIn("source_anchors", doctor["issues"])
+        with self.assertRaises(InvariantViolation):
+            self.r.get_card("m-in")
+
+    def test_ingested_version_text_tamper_blocks_reads_and_writes(self):
+        self.setup_source("src-1", None, "Source 1")
+        self.r.ingest_text("src-1", "v1", "Alpha\n\nBeta", idempotency_key=self.key("ing"))
+        ev = [{"source_id": "src-1", "version_id": "v1", "anchor": "p0001"}]
+        self.r.create_candidate(
+            "c1", "src-1", "v1", {"evidence": ev}, idempotency_key=self.key("c1")
+        )
+        content = _content(source_id="src-1", version_id="v1", evidence=ev)
+        self.r.create_card("m1", "c1", content, idempotency_key=self.key("m1"))
+        self.r.approve("m1", 1, idempotency_key=self.key("a1"))
+        self.r.create_candidate(
+            "c2", "src-1", "v1", {"evidence": ev}, idempotency_key=self.key("c2")
+        )
+        self.r.create_card("m2", "c2", content, idempotency_key=self.key("m2"))
+        self.assertTrue(self.r.doctor()["ok"], self.r.doctor())
+
+        # Tamper the retained normalized text while leaving version digest as is.
+        self.r.db.execute(
+            "UPDATE source_contents SET normalized_text=? "
+            "WHERE source_id='src-1' AND version_id='v1'",
+            ("Alpha\n\nEVIL",),
+        )
+        with self.assertRaises(InvariantViolation):
+            self.r.search_eligible(actor="local")
+        report = self.r.search_report(actor="local")
+        self.assertEqual("blocked", report["status"])
+        self.assertEqual([], report["cards"])
+        self.assertEqual("invariant_violation", report["reason"])
+        with self.assertRaises(InvariantViolation):
+            self.r.get_card("m1")
+        with self.assertRaises(InvariantViolation):
+            self.r.approve("m2", 1, idempotency_key=self.key("a2"))
+        with self.assertRaises(InvariantViolation):
+            self.r.create_candidate(
+                "c3", "src-1", "v1", {"summary": "auto"}, idempotency_key=self.key("c3")
+            )
+        with self.assertRaises(InvariantViolation):
+            self.r.create_card("m3", "c1", content, idempotency_key=self.key("m3"))
+        with self.assertRaises(InvariantViolation):
+            self.r.revise_card("m1", 1, "c1", content, idempotency_key=self.key("r1"))
+        with self.assertRaises(InvariantViolation):
+            self.r.list_anchors("src-1", "v1")
+        with self.assertRaises(InvariantViolation):
+            self.r.get_candidate("c1")
+        self.assertEqual(
+            0,
+            self.r.db.execute("SELECT COUNT(*) FROM approvals WHERE card_id='m2'").fetchone()[0],
+        )
+        self.assertIsNone(
+            self.r.db.execute("SELECT 1 FROM candidates WHERE candidate_id='c3'").fetchone()
+        )
+        self.assertIsNone(
+            self.r.db.execute("SELECT 1 FROM material_cards WHERE card_id='m3'").fetchone()
+        )
+        doctor = self.r.doctor()
+        self.assertFalse(doctor["ok"])
+        self.assertIn("source_content", doctor["issues"])
+        self.assertEqual(
+            "Alpha\n\nEVIL",
+            self.r.db.execute(
+                "SELECT normalized_text FROM source_contents WHERE source_id='src-1' AND version_id='v1'"
+            ).fetchone()[0],
+        )
+
+    def test_transaction_batch_with_ingest_and_pipeline_run_rollback(self):
+        self.setup_source("src-1", None, "Source 1")
+        gen0 = self.r.status()["generation"]
+        with self.r.transaction():
+            self.r.ingest_text("src-1", "v1", "One\n\nTwo", idempotency_key="tx-ing")
+            self.r.save_pipeline_run(
+                "RUN-tx", "src-1", "v1", "completed", {"ok": True},
+                idempotency_key="tx-run",
+            )
+            self.assertTrue(self.r.db.in_transaction)
+            self.assertEqual(2, len(self.r.list_anchors("src-1", "v1")))
+            self.assertEqual("RUN-tx", self.r.get_pipeline_run("RUN-tx")["run_id"])
+        self.assertFalse(self.r.db.in_transaction)
+        self.assertEqual(gen0 + 2, self.r.status()["generation"])
+        self.assertEqual(["v1"], [v["version_id"] for v in self.r.list_versions("src-1")])
+        self.assertEqual("RUN-tx", self.r.get_pipeline_run("RUN-tx")["run_id"])
+
+        gen1 = self.r.status()["generation"]
+        events_before = len(self.r.list_events(limit=1000))
+        with self.assertRaises(RuntimeError):
+            with self.r.transaction():
+                self.r.ingest_text("src-1", "v2", "Rollback\n\ncontent", idempotency_key="tx-ing2")
+                self.r.save_pipeline_run(
+                    "RUN-roll", "src-1", "v2", "completed", {"ok": True},
+                    idempotency_key="tx-run2",
+                )
+                raise RuntimeError("boom")
+        self.assertFalse(self.r.db.in_transaction)
+        self.assertEqual(gen1, self.r.status()["generation"])
+        self.assertEqual(events_before, len(self.r.list_events(limit=1000)))
+        self.assertEqual(["v1"], [v["version_id"] for v in self.r.list_versions("src-1")])
+        for table in ("source_contents", "source_anchors", "pipeline_runs"):
+            condition = "run_id='RUN-roll'" if table == "pipeline_runs" else "version_id='v2'"
+            self.assertIsNone(
+                self.r.db.execute(f"SELECT 1 FROM {table} WHERE {condition}").fetchone()
+            )
+        # Rolled-back dedup keys are reusable.
+        retried = self.r.ingest_text("src-1", "v2", "Rollback\n\ncontent", idempotency_key="tx-ing2")
+        self.assertFalse(retried["existing"])
+        self.assertEqual(2, retried["version_order"])
+
+    def test_schema_v4_initialized_with_new_tables(self):
+        self.assertEqual(4, self.r.status()["schema_version"])
+        cols = {
+            table: [r[1] for r in self.r.db.execute(f"PRAGMA table_info({table})").fetchall()]
+            for table in ("source_contents", "source_anchors", "source_ingest_meta", "pipeline_runs")
+        }
+        self.assertEqual(
+            ["source_id", "version_id", "raw_retention", "normalized_text", "normalized_sha256", "created_at_ms"],
+            cols["source_contents"],
+        )
+        self.assertEqual(
+            ["source_id", "version_id", "anchor", "paragraph_index", "paragraph_sha256"],
+            cols["source_anchors"],
+        )
+        self.assertEqual(
+            ["source_id", "version_id", "ingest_mode", "raw_retention",
+             "anchors_manifest_sha256", "created_at_ms"],
+            cols["source_ingest_meta"],
+        )
+        self.assertEqual(
+            ["run_id", "source_id", "version_id", "status", "config_sha256",
+             "report_json", "report_sha256", "created_at_ms"],
+            cols["pipeline_runs"],
+        )
+        triggers = {
+            r[0] for r in self.r.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        self.assertIn("source_ingest_meta_no_update", triggers)
+        self.assertIn("source_ingest_meta_no_delete", triggers)
+        self.assertIn("source_ingest_meta_no_replace", triggers)
+        self.assertTrue(self.r.doctor()["ok"], self.r.doctor())
 
     # ------------------------------------------------------- read-only/safety
     def test_read_only_repository_queries(self):

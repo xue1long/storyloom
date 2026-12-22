@@ -17,9 +17,58 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# V1.2 R1/R2 source text ingestion, paragraph anchors and pipeline run records.
+_RAW_RETENTIONS = ("allowed", "denied")
+_MAX_TEXT_CHARS = 2_000_000
+_MAX_PARAGRAPHS = 50_000
+_PIPELINE_RUN_STATUSES = frozenset(
+    {
+        "completed",
+        "completed_with_rejections",
+        "failed",
+        "dry_run",
+        "blocked",
+        "partial",
+        "success",
+        "error",
+        "ok",
+    }
+)
+# Host absolute path shapes that must never be persisted in a run report.
+# Detection searches anywhere in a string (sentence-start, embedded, quoted):
+# - drive paths like C:\x or D:/x, but not URL schemes such as https:// (the
+#   scheme letter is preceded by another scheme character) nor scheme:// forms;
+# - UNC paths \\server\share (backslash form, anywhere);
+# - POSIX/UNC-root paths starting with "/" at a token boundary (single or
+#   multiple segments, with/without trailing slash, e.g. /home, /home/,
+#   /etc/, /tmp/a/b, //server/share, path:/home/x); a "/" inside a relative
+#   path (docs/report.json, ./x, ../x) is not at a boundary;
+# - file:/ URIs which name host filesystem paths.
+# URL spans (scheme://...) are masked before slash detection so legitimate
+# https://example.org/a/b, HTTP://...#, https://host:8443/a/b URLs pass,
+# while embedded host paths outside the URL (e.g. "see https://x/y and /home")
+# are still rejected.
+_WIN_ABS_PATH = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z]:[\\/](?!/)")
+_UNC_ABS_PATH = re.compile(r"\\\\[^\\\s\"']+\\[^\\\s\"']+")
+_SLASH_ABS_PATH = re.compile(r"(?<![A-Za-z0-9._~%+@-])/(?=/|[A-Za-z0-9._~-])")
+_URL_SPAN = re.compile(r"(?i)\b(?:https?|ftps?|wss?)://[^\s\"'<>]*")
+_FILE_URI = re.compile(r"(?i)(?<![A-Za-z0-9])file:/")
+
+
+def _contains_host_path(value: str) -> bool:
+    """Return True when a report string contains a host filesystem path."""
+    if (
+        _WIN_ABS_PATH.search(value)
+        or _UNC_ABS_PATH.search(value)
+        or _FILE_URI.search(value)
+    ):
+        return True
+    without_urls = _URL_SPAN.sub(" ", value)
+    return _SLASH_ABS_PATH.search(without_urls) is not None
 
 ALLOWED_TYPES = (
     "idea",
@@ -86,6 +135,51 @@ CREATE TABLE IF NOT EXISTS source_versions(
   created_at_ms INTEGER NOT NULL,
   PRIMARY KEY(source_id,version_id),
   UNIQUE(source_id,version_order)
+);
+CREATE TABLE IF NOT EXISTS source_contents(
+  source_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  raw_retention TEXT NOT NULL CHECK(raw_retention IN ('allowed','denied')),
+  normalized_text TEXT,
+  normalized_sha256 TEXT NOT NULL CHECK(length(normalized_sha256)=71 AND substr(normalized_sha256,1,7)='sha256:'),
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(source_id,version_id),
+  FOREIGN KEY(source_id,version_id) REFERENCES source_versions(source_id,version_id),
+  CHECK((raw_retention='allowed' AND normalized_text IS NOT NULL)
+        OR (raw_retention='denied' AND normalized_text IS NULL))
+);
+CREATE TABLE IF NOT EXISTS source_anchors(
+  source_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  anchor TEXT NOT NULL,
+  paragraph_index INTEGER NOT NULL CHECK(paragraph_index>=0),
+  paragraph_sha256 TEXT NOT NULL CHECK(length(paragraph_sha256)=71 AND substr(paragraph_sha256,1,7)='sha256:'),
+  PRIMARY KEY(source_id,version_id,anchor),
+  UNIQUE(source_id,version_id,paragraph_index),
+  FOREIGN KEY(source_id,version_id) REFERENCES source_versions(source_id,version_id)
+);
+CREATE TABLE IF NOT EXISTS source_ingest_meta(
+  source_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  ingest_mode TEXT NOT NULL CHECK(ingest_mode IN ('ingested','metadata_only')),
+  raw_retention TEXT CHECK(raw_retention IN ('allowed','denied')),
+  anchors_manifest_sha256 TEXT CHECK(anchors_manifest_sha256 IS NULL OR (length(anchors_manifest_sha256)=71 AND substr(anchors_manifest_sha256,1,7)='sha256:')),
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(source_id,version_id),
+  FOREIGN KEY(source_id,version_id) REFERENCES source_versions(source_id,version_id) ON DELETE CASCADE,
+  CHECK((ingest_mode='ingested' AND raw_retention IS NOT NULL AND anchors_manifest_sha256 IS NOT NULL)
+        OR (ingest_mode='metadata_only' AND raw_retention IS NULL AND anchors_manifest_sha256 IS NULL))
+);
+CREATE TABLE IF NOT EXISTS pipeline_runs(
+  run_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('completed','completed_with_rejections','failed','dry_run','blocked','partial','success','error','ok')),
+  config_sha256 TEXT CHECK(config_sha256 IS NULL OR (length(config_sha256)=71 AND substr(config_sha256,1,7)='sha256:')),
+  report_json TEXT NOT NULL,
+  report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=71 AND substr(report_sha256,1,7)='sha256:'),
+  created_at_ms INTEGER NOT NULL,
+  FOREIGN KEY(source_id,version_id) REFERENCES source_versions(source_id,version_id)
 );
 CREATE TABLE IF NOT EXISTS candidates(
   candidate_id TEXT PRIMARY KEY,
@@ -179,6 +273,13 @@ CREATE TRIGGER IF NOT EXISTS card_revisions_no_update BEFORE UPDATE ON card_revi
 BEGIN SELECT RAISE(ABORT,'immutable_revision'); END;
 CREATE TRIGGER IF NOT EXISTS card_revisions_no_delete BEFORE DELETE ON card_revisions
 BEGIN SELECT RAISE(ABORT,'immutable_revision'); END;
+CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_update BEFORE UPDATE ON source_ingest_meta
+BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
+CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_delete BEFORE DELETE ON source_ingest_meta
+BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
+CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_replace BEFORE INSERT ON source_ingest_meta
+WHEN EXISTS(SELECT 1 FROM source_ingest_meta WHERE source_id=NEW.source_id AND version_id=NEW.version_id)
+BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
 """
 
 _INDEX_DDL = """
@@ -200,6 +301,10 @@ _REQUIRED_TABLE_COLUMNS = {
     "sources": ["source_id", "title", "lifecycle", "auth_revision", "created_at_ms", "updated_at_ms"],
     "source_grants": ["source_id", "principal", "granted", "grant_revision", "changed_at_ms"],
     "source_versions": ["source_id", "version_id", "version_order", "source_ref", "content_sha256", "created_at_ms"],
+    "source_contents": ["source_id", "version_id", "raw_retention", "normalized_text", "normalized_sha256", "created_at_ms"],
+    "source_anchors": ["source_id", "version_id", "anchor", "paragraph_index", "paragraph_sha256"],
+    "source_ingest_meta": ["source_id", "version_id", "ingest_mode", "raw_retention", "anchors_manifest_sha256", "created_at_ms"],
+    "pipeline_runs": ["run_id", "source_id", "version_id", "status", "config_sha256", "report_json", "report_sha256", "created_at_ms"],
     "candidates": ["candidate_id", "source_id", "version_id", "payload_json", "payload_sha256", "created_at_ms"],
     "candidate_evidence": ["candidate_id", "evidence_no", "source_id", "version_id", "locator", "evidence_sha256"],
     "material_cards": ["card_id", "current_revision", "lifecycle", "created_at_ms", "updated_at_ms"],
@@ -211,7 +316,67 @@ _REQUIRED_TABLE_COLUMNS = {
     "events": ["event_seq", "event_id", "event_type", "subject_type", "subject_id", "payload_json", "created_at_ms"],
     "command_dedup": ["idempotency_key", "command_type", "request_sha256", "result_json", "committed_at_ms"],
 }
-_REQUIRED_TRIGGERS = ("events_no_update", "events_no_delete", "card_revisions_no_update", "card_revisions_no_delete")
+_REQUIRED_TRIGGERS = (
+    "events_no_update",
+    "events_no_delete",
+    "card_revisions_no_update",
+    "card_revisions_no_delete",
+    "source_ingest_meta_no_update",
+    "source_ingest_meta_no_delete",
+    "source_ingest_meta_no_replace",
+)
+_MARKER_TRIGGERS = (
+    "source_ingest_meta_no_update",
+    "source_ingest_meta_no_delete",
+    "source_ingest_meta_no_replace",
+)
+
+
+def _normalize_trigger_sql(sql: str) -> str:
+    text = re.sub(r"\s+", " ", sql.strip().rstrip(";")).strip().lower()
+    # Treat whitespace around punctuation/operators as equivalent so
+    # reformatted-but-identical trigger definitions still validate.
+    return re.sub(r"\s*([(),;=])\s*", r"\1", text)
+
+
+# Expected trigger definitions (as stored in sqlite_master.sql).  Opening a
+# database verifies both presence and normalized definition so a trigger
+# removed or weakened while schema_version stays unchanged fails closed.
+_EXPECTED_TRIGGER_SQL = {
+    name: _normalize_trigger_sql(sql)
+    for name, sql in {
+        "events_no_update": (
+            "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+            "BEGIN SELECT RAISE(ABORT,'append_only'); END"
+        ),
+        "events_no_delete": (
+            "CREATE TRIGGER events_no_delete BEFORE DELETE ON events "
+            "BEGIN SELECT RAISE(ABORT,'append_only'); END"
+        ),
+        "card_revisions_no_update": (
+            "CREATE TRIGGER card_revisions_no_update BEFORE UPDATE ON card_revisions "
+            "BEGIN SELECT RAISE(ABORT,'immutable_revision'); END"
+        ),
+        "card_revisions_no_delete": (
+            "CREATE TRIGGER card_revisions_no_delete BEFORE DELETE ON card_revisions "
+            "BEGIN SELECT RAISE(ABORT,'immutable_revision'); END"
+        ),
+        "source_ingest_meta_no_update": (
+            "CREATE TRIGGER source_ingest_meta_no_update BEFORE UPDATE ON source_ingest_meta "
+            "BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END"
+        ),
+        "source_ingest_meta_no_delete": (
+            "CREATE TRIGGER source_ingest_meta_no_delete BEFORE DELETE ON source_ingest_meta "
+            "BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END"
+        ),
+        "source_ingest_meta_no_replace": (
+            "CREATE TRIGGER source_ingest_meta_no_replace BEFORE INSERT ON source_ingest_meta "
+            "WHEN EXISTS(SELECT 1 FROM source_ingest_meta WHERE source_id=NEW.source_id "
+            "AND version_id=NEW.version_id) "
+            "BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END"
+        ),
+    }.items()
+}
 
 
 def _now() -> int:
@@ -279,6 +444,119 @@ def _clean_text(value: Any, *, max_len: int) -> str:
     return text
 
 
+def _split_paragraphs(normalized: str) -> list[str]:
+    """Split normalized text on one or more blank lines into paragraphs.
+
+    ``normalized`` is expected to have ``\\n`` line endings and no trailing
+    whitespace on any line.  Blank lines close the current paragraph; runs of
+    blank lines act as one separator.  A non-empty text without any blank line
+    yields a single paragraph.
+    """
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in normalized.split("\n"):
+        if line == "":
+            if current:
+                paragraphs.append("\n".join(current))
+                current = []
+        else:
+            current.append(line)
+    if current:
+        paragraphs.append("\n".join(current))
+    return paragraphs
+
+
+def _normalize_source_text(text: Any) -> tuple[str, list[str]]:
+    """Normalize ingested text and return (normalized_text, paragraphs).
+
+    Normalization: ``\\r\\n``/``\\r`` -> ``\\n``; strip trailing whitespace
+    from every line; drop leading/trailing blank lines.  The canonical
+    normalized text is what its ``sha256`` commits to.  Paragraphs are split
+    on one or more blank lines and receive stable anchors ``p0001``,
+    ``p0002``, ... (1-based, matching the legacy NML convention).
+    """
+    if not isinstance(text, str):
+        raise InvalidInput()
+    if len(text) > _MAX_TEXT_CHARS or "\x00" in text:
+        raise InvalidInput()
+    unified = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in unified.split("\n")]
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    normalized = "\n".join(lines)
+    if not normalized.strip():
+        raise InvalidInput()
+    paragraphs = _split_paragraphs(normalized)
+    if not paragraphs or len(paragraphs) > _MAX_PARAGRAPHS:
+        raise InvalidInput()
+    return normalized, paragraphs
+
+
+def _anchors_manifest_sha(sid: str, vid: str, content_sha: str, raw_retention: str,
+                          anchors: list[Any]) -> str:
+    """Canonical digest binding a version's ingest mode and ordered anchors.
+
+    Committed to ``source_ingest_meta.anchors_manifest_sha256`` in the same
+    transaction as ingest.  It covers source/version identity, content digest,
+    retention decision and every ordered ``(anchor, paragraph_index,
+    paragraph_sha256)`` triple, so even ``raw_retention='denied'`` versions
+    (whose text is not stored) can detect any later anchor/sha substitution.
+    """
+    payload = {
+        "source_id": sid,
+        "version_id": vid,
+        "content_sha256": content_sha,
+        "raw_retention": raw_retention,
+        "anchors": [
+            {
+                "anchor": item["anchor"],
+                "paragraph_index": item["paragraph_index"],
+                "paragraph_sha256": item["paragraph_sha256"],
+            }
+            for item in anchors
+        ],
+    }
+    return _digest(_canonical_json(payload))
+
+
+def _check_report_tree(value: Any, depth: int = 0) -> None:
+    """Validate a pipeline run report: JSON-safe, bounded, no host paths."""
+    if depth > 32:
+        raise InvalidInput()
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        if len(value) > _MAX_JSON_CHARS or "\x00" in value:
+            raise InvalidInput()
+        if _contains_host_path(value):
+            raise InvalidInput()
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise InvalidInput()
+        return
+    if isinstance(value, list):
+        if len(value) > 10_000:
+            raise InvalidInput()
+        for item in value:
+            _check_report_tree(item, depth + 1)
+        return
+    if isinstance(value, dict):
+        if len(value) > 1_000:
+            raise InvalidInput()
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 256 or key == "":
+                raise InvalidInput()
+            _check_report_tree(key, depth + 1)
+            _check_report_tree(item, depth + 1)
+        return
+    raise InvalidInput()
+
+
 def _search_text(content: dict[str, Any]) -> str:
     parts: list[str] = []
 
@@ -344,6 +622,9 @@ class SourceRepository:
                 ).fetchone()
                 if row is None or row[0] != SCHEMA_VERSION:
                     raise SchemaMismatch()
+                # Fail closed on missing/weakened protection triggers even
+                # when schema_version matches (they guard immutability).
+                self._validate_required_triggers()
                 if initialize:
                     self.db.execute("PRAGMA journal_mode=WAL")
                     self.db.execute("PRAGMA synchronous=FULL")
@@ -375,6 +656,8 @@ class SourceRepository:
                 ).fetchone()
                 if row is None or row[0] != SCHEMA_VERSION:
                     raise SchemaMismatch()
+                # Verify our own freshly created trigger definitions too.
+                self._validate_required_triggers()
         except SchemaMismatch:
             self.db.close()
             raise
@@ -393,6 +676,34 @@ class SourceRepository:
             self.db.close()
         except sqlite3.Error:
             raise StorageFailure() from None
+
+    def _validate_required_triggers(self, names: tuple[str, ...] | None = None) -> None:
+        """Verify required triggers exist with their expected definitions.
+
+        Presence plus normalized CREATE TRIGGER SQL (table, event, WHEN clause
+        and RAISE body) are checked.  Missing or altered definitions raise
+        ``SchemaMismatch``; doctor stays read-only and reports instead.
+        """
+        wanted = _REQUIRED_TRIGGERS if names is None else names
+        try:
+            rows = self.db.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        except sqlite3.Error:
+            raise SchemaMismatch() from None
+        found = {
+            row["name"].lower(): row["sql"]
+            for row in rows
+            if isinstance(row["name"], str)
+        }
+        for name in wanted:
+            key = name.lower()
+            sql = found.get(key)
+            expected = _EXPECTED_TRIGGER_SQL.get(key)
+            if not isinstance(sql, str) or expected is None:
+                raise SchemaMismatch()
+            if _normalize_trigger_sql(sql) != expected:
+                raise SchemaMismatch()
 
     # ------------------------------------------------------------------ helpers
     def _id(self, value: Any) -> str:
@@ -466,7 +777,11 @@ class SourceRepository:
                 raise StorageFailure() from None
 
     @contextmanager
-    def _snapshot(self):
+    def _snapshot(self, *, validate_triggers: bool = True):
+        if validate_triggers:
+            # Re-check marker protection triggers on every read snapshot so a
+            # trigger dropped on the current connection cannot unlock reads.
+            self._validate_required_triggers(_MARKER_TRIGGERS)
         if self.db.in_transaction:
             yield
             return
@@ -498,6 +813,8 @@ class SourceRepository:
                  subject_type: str = "source", subject_id: str | None = None):
         key = self._id(key)
         actor = self._id(actor)
+        # Re-check marker protection triggers before every write transaction.
+        self._validate_required_triggers(_MARKER_TRIGGERS)
         req = _digest(_canonical_json({"actor": actor, "data": data}))
         managed = self._tx_depth > 0
         savepoint: str | None = None
@@ -633,6 +950,175 @@ class SourceRepository:
             (sid, vid),
         ).fetchone()
 
+    def _ingested_version_state(self, sid: str, vid: str, version_sha: Any) -> dict[str, Any] | None:
+        """Verify an ingested source version end to end (fail-closed).
+
+        Every v4 source version carries an immutable marker row in
+        ``source_ingest_meta`` written in the same transaction as the version:
+        ``metadata_only`` for ``version(...)`` and ``ingested`` for
+        ``ingest_text(...)``.  A missing/unknown marker is corruption and
+        never treated as metadata-only.
+
+        Returns ``None`` only for ``metadata_only`` versions (which must have
+        no ``source_contents``/``source_anchors`` rows).  Any ``ingested``
+        version must satisfy all of:
+
+        - both ``source_contents`` and ``source_anchors`` exist and are non-empty;
+        - marker retention/manifest match the content row and anchor rows;
+        - ``source_contents.normalized_sha256 == source_versions.content_sha256``;
+        - anchors are contiguous ``p0001..pNNNN`` with ``paragraph_index`` 0..n-1;
+        - the ordered anchors/content digest equals the manifest digest
+          committed at ingest (this also protects ``raw_retention='denied'``
+          versions whose text is not stored);
+        - ``raw_retention='denied'`` stores no text (only digests/anchors);
+        - ``raw_retention='allowed'`` stores canonical normalized text whose
+          digest equals ``content_sha256`` and whose paragraphs match every
+          anchor's ``paragraph_index``/``anchor``/``paragraph_sha256``.
+
+        Missing or inconsistent marker/content/anchor metadata raises
+        ``InvariantViolation`` so queries, approvals, candidate/card writes,
+        listings and anchor reads all fail closed on tampering.
+        """
+        marker = self.db.execute(
+            "SELECT ingest_mode,raw_retention,anchors_manifest_sha256,created_at_ms "
+            "FROM source_ingest_meta WHERE source_id=? AND version_id=?",
+            (sid, vid),
+        ).fetchone()
+        content_row = self.db.execute(
+            "SELECT raw_retention,normalized_text,normalized_sha256 FROM source_contents "
+            "WHERE source_id=? AND version_id=?",
+            (sid, vid),
+        ).fetchone()
+        anchor_rows = self.db.execute(
+            "SELECT anchor,paragraph_index,paragraph_sha256 FROM source_anchors "
+            "WHERE source_id=? AND version_id=? ORDER BY paragraph_index",
+            (sid, vid),
+        ).fetchall()
+        if marker is None:
+            raise InvariantViolation()
+        mode = marker["ingest_mode"]
+        if mode == "metadata_only":
+            if (marker["raw_retention"] is not None
+                    or marker["anchors_manifest_sha256"] is not None
+                    or content_row is not None
+                    or anchor_rows):
+                raise InvariantViolation()
+            return None
+        if mode != "ingested":
+            raise InvariantViolation()
+        if content_row is None or not anchor_rows:
+            raise InvariantViolation()
+        if not isinstance(version_sha, str) or not _SHA.fullmatch(version_sha):
+            raise InvariantViolation()
+        raw_retention = marker["raw_retention"]
+        if raw_retention not in _RAW_RETENTIONS:
+            raise InvariantViolation()
+        manifest = marker["anchors_manifest_sha256"]
+        if not isinstance(manifest, str) or not _SHA.fullmatch(manifest):
+            raise InvariantViolation()
+        if content_row["raw_retention"] != raw_retention:
+            raise InvariantViolation()
+        if content_row["normalized_sha256"] != version_sha:
+            raise InvariantViolation()
+        for idx, row in enumerate(anchor_rows):
+            sha_value = row["paragraph_sha256"]
+            if (row["anchor"] != f"p{idx + 1:04d}"
+                    or row["paragraph_index"] != idx
+                    or not isinstance(sha_value, str)
+                    or not _SHA.fullmatch(sha_value)):
+                raise InvariantViolation()
+        anchor_dicts = [dict(row) for row in anchor_rows]
+        if _anchors_manifest_sha(sid, vid, version_sha, raw_retention, anchor_dicts) != manifest:
+            raise InvariantViolation()
+        if raw_retention == "denied":
+            if content_row["normalized_text"] is not None:
+                raise InvariantViolation()
+            return {
+                "raw_retention": "denied",
+                "anchors": anchor_dicts,
+                "paragraphs": None,
+            }
+        stored_text = content_row["normalized_text"]
+        if not isinstance(stored_text, str):
+            raise InvariantViolation()
+        if _digest(stored_text) != version_sha:
+            raise InvariantViolation()
+        try:
+            normalized, paragraphs = _normalize_source_text(stored_text)
+        except NMLError:
+            raise InvariantViolation() from None
+        if normalized != stored_text or len(anchor_rows) != len(paragraphs):
+            raise InvariantViolation()
+        for row, paragraph in zip(anchor_rows, paragraphs):
+            if row["paragraph_sha256"] != _digest(paragraph):
+                raise InvariantViolation()
+        return {
+            "raw_retention": "allowed",
+            "anchors": [dict(row) for row in anchor_rows],
+            "paragraphs": paragraphs,
+        }
+
+    def _verify_version_integrity(self, sid: str, vid: str, version_sha: Any = None) -> None:
+        """Fail-closed integrity check for one source version's ingested data."""
+        if version_sha is None:
+            row = self.db.execute(
+                "SELECT content_sha256 FROM source_versions WHERE source_id=? AND version_id=?",
+                (sid, vid),
+            ).fetchone()
+            if row is None:
+                raise InvariantViolation()
+            version_sha = row["content_sha256"]
+        self._ingested_version_state(sid, vid, version_sha)
+
+    def _register_anchors_for(self, sid: str, vid: str) -> set[str] | None:
+        """Return the registered anchors for an exact source/version.
+
+        ``None`` means the version is metadata-only (registered through
+        ``version(...)`` with no ingested text); such versions keep the
+        legacy free-form locator behaviour so existing callers stay valid.
+        Ingested versions are fully re-verified first, so tampered or deleted
+        content/anchors raise ``InvariantViolation`` instead of silently
+        degrading to metadata-only behaviour.
+        """
+        row = self.db.execute(
+            "SELECT content_sha256 FROM source_versions WHERE source_id=? AND version_id=?",
+            (sid, vid),
+        ).fetchone()
+        if row is None:
+            raise InvariantViolation()
+        state = self._ingested_version_state(sid, vid, row["content_sha256"])
+        if state is None:
+            return None
+        return {item["anchor"] for item in state["anchors"]}
+
+    def _validate_evidence_item_anchors(self, item: dict[str, Any], sid: str, vid: str) -> None:
+        """When a version has registered anchors, every referenced anchor must exist.
+
+        References are taken from ``anchor``, every item of ``anchors`` and
+        ``locator``.  If none of those is supplied the evidence has no anchor
+        and is rejected for an anchored version.  Unknown anchors raise
+        ``InvalidInput`` (typed, no content echoed).
+        """
+        known = self._register_anchors_for(sid, vid)
+        if known is None:
+            return
+        refs: list[str] = []
+        anchor = item.get("anchor")
+        if anchor is not None:
+            refs.append(_clean_text(anchor, max_len=2048))
+        anchors = item.get("anchors")
+        if anchors is not None:
+            for value in anchors:
+                refs.append(_clean_text(value, max_len=2048))
+        locator = item.get("locator")
+        if locator is not None:
+            refs.append(_clean_text(locator, max_len=2048))
+        if not refs:
+            raise InvalidInput()
+        for ref in refs:
+            if ref not in known:
+                raise InvalidInput()
+
     def _normalize_content(self, content: Any) -> tuple[dict[str, Any], str]:
         if not isinstance(content, dict):
             raise InvalidInput()
@@ -668,6 +1154,7 @@ class SourceRepository:
             for key in ("content_sha256", "sha256", "version_sha256"):
                 if key in item and item[key] is not None and item[key] != row["content_sha256"]:
                     raise InvalidInput()
+            self._validate_evidence_item_anchors(item, sid, vid)
             copied = dict(item)
             copied["source_id"] = sid
             copied["version_id"] = vid
@@ -712,6 +1199,7 @@ class SourceRepository:
                 for key in ("content_sha256", "sha256", "version_sha256"):
                     if key in item and item[key] is not None and item[key] != row["content_sha256"]:
                         raise InvalidInput()
+                self._validate_evidence_item_anchors(item, sid, vid)
                 copied = dict(item)
                 copied["source_id"] = sid
                 copied["version_id"] = vid
@@ -749,6 +1237,7 @@ class SourceRepository:
             row = self._evidence_version_row(sid, vid)
             if row is None:
                 raise InvariantViolation()
+            self._ingested_version_state(sid, vid, row["content_sha256"])
             if row["lifecycle"] != "active":
                 raise Conflict()
             grant = self.db.execute(
@@ -789,6 +1278,10 @@ class SourceRepository:
             return "candidate_invalid"
         if not isinstance(version["content_sha256"], str) or not _SHA.fullmatch(version["content_sha256"]):
             return "candidate_invalid"
+        try:
+            self._ingested_version_state(row["source_id"], row["version_id"], version["content_sha256"])
+        except InvariantViolation:
+            return "evidence_invalid"
         ev_rows = self.db.execute(
             "SELECT evidence_no,source_id,version_id,evidence_sha256 "
             "FROM candidate_evidence WHERE candidate_id=? ORDER BY evidence_no",
@@ -813,6 +1306,10 @@ class SourceRepository:
             if not isinstance(version_sha, str) or not _SHA.fullmatch(version_sha):
                 return "evidence_invalid"
             if evidence_sha != version_sha:
+                return "evidence_invalid"
+            try:
+                self._ingested_version_state(ev["source_id"], ev["version_id"], version_sha)
+            except InvariantViolation:
                 return "evidence_invalid"
         return None
 
@@ -878,6 +1375,7 @@ class SourceRepository:
             row = self._evidence_version_row(sid, vid)
             if row is None:
                 raise InvariantViolation()
+            self._ingested_version_state(sid, vid, row["content_sha256"])
             if row["lifecycle"] != "active":
                 reason = reason or "source_inactive"
             ev_grant = self.db.execute(
@@ -1270,15 +1768,276 @@ class SourceRepository:
                 "SELECT COALESCE(MAX(version_order),0)+1 FROM source_versions WHERE source_id=?",
                 (sid,),
             ).fetchone()[0]
+            now = _now()
             self.db.execute(
                 "INSERT INTO source_versions(source_id,version_id,version_order,source_ref,content_sha256,created_at_ms) "
                 "VALUES(?,?,?,?,?,?)",
-                (sid, vid, order, source_ref, content_sha256, _now()),
+                (sid, vid, order, source_ref, content_sha256, now),
+            )
+            # Immutable ingest marker: metadata-only versions keep legacy
+            # free-form locators and can never be confused with ingested ones.
+            self.db.execute(
+                "INSERT INTO source_ingest_meta(source_id,version_id,ingest_mode,raw_retention,"
+                "anchors_manifest_sha256,created_at_ms) VALUES(?,?,'metadata_only',NULL,NULL,?)",
+                (sid, vid, now),
             )
             return {"source_id": sid, "version_id": vid, "version_order": order, "existing": False}
 
         return self._write("source.version", data, idempotency_key, actor, op,
                            subject_type="source", subject_id=sid)
+
+    def ingest_text(self, source_id: str, version_id: str, text: str, *,
+                    raw_retention: str = "allowed", source_ref: str = "local-text",
+                    actor: str = "local", idempotency_key: str):
+        """Ingest explicit text as a new source version with paragraph anchors.
+
+        Text normalization: ``\\r\\n``/``\\r`` -> ``\\n``, trailing whitespace
+        stripped per line, leading/trailing blank lines dropped.  The
+        canonical normalized text digest is ``sha256:<64hex>``.  Paragraphs
+        are separated by one or more blank lines and anchored ``p0001``,
+        ``p0002``, ... (1-based, legacy NML convention); a text without blank
+        lines is one paragraph.  ``content_sha256`` commits to the normalized
+        text and every anchor commits to its paragraph digest.
+
+        ``raw_retention`` must be ``allowed`` or ``denied``.  When ``denied``
+        no raw or normalized text is stored anywhere (DB, event, dedup or
+        result): only the text/paragraph digests, anchor metadata and rights
+        flag are persisted.  ``get_paragraphs`` then fails closed.
+
+        Duplicate ``(source_id, version_id)``: identical content, source_ref
+        and retention return the stored safe result with ``existing: True``;
+        any difference (including targeting a metadata-only version created
+        by ``version(...)``) raises ``Conflict``.  Existing source/version
+        authority semantics apply (active source + actor grant required).
+        """
+        sid, vid = self._id(source_id), self._id(version_id)
+        if raw_retention not in _RAW_RETENTIONS:
+            raise InvalidInput()
+        if (not isinstance(source_ref, str) or not source_ref.strip()
+                or len(source_ref) > 2048 or "\x00" in source_ref):
+            raise InvalidInput()
+        normalized, paragraphs = _normalize_source_text(text)
+        content_sha = _digest(normalized)
+        anchors: list[dict[str, Any]] = []
+        for idx, paragraph in enumerate(paragraphs):
+            anchors.append({
+                "anchor": f"p{idx + 1:04d}",
+                "paragraph_index": idx,
+                "paragraph_sha256": _digest(paragraph),
+            })
+        manifest_sha = _anchors_manifest_sha(sid, vid, content_sha, raw_retention, anchors)
+        data = {
+            "source_id": sid,
+            "version_id": vid,
+            "source_ref": source_ref,
+            "raw_retention": raw_retention,
+            "text_sha256": _digest(text),
+            "content_sha256": content_sha,
+        }
+        stored_text = normalized if raw_retention == "allowed" else None
+
+        def safe_result(order: int, *, existing: bool) -> dict[str, Any]:
+            return {
+                "source_id": sid,
+                "version_id": vid,
+                "version_order": order,
+                "source_ref": source_ref,
+                "content_sha256": content_sha,
+                "raw_retention": raw_retention,
+                "raw_retained": raw_retention == "allowed",
+                "anchors": [dict(item) for item in anchors],
+                "existing": existing,
+            }
+
+        def op():
+            src = self.db.execute(
+                "SELECT lifecycle FROM sources WHERE source_id=?", (sid,)
+            ).fetchone()
+            if not src:
+                raise NotFound()
+            if src["lifecycle"] != "active":
+                raise Conflict()
+            grant_row = self.db.execute(
+                "SELECT granted FROM source_grants WHERE source_id=? AND principal=?",
+                (sid, actor),
+            ).fetchone()
+            if grant_row is None or grant_row["granted"] != 1:
+                raise Unauthorized()
+            old = self.db.execute(
+                "SELECT version_order,source_ref,content_sha256 FROM source_versions "
+                "WHERE source_id=? AND version_id=?",
+                (sid, vid),
+            ).fetchone()
+            if old:
+                if old["source_ref"] != source_ref or old["content_sha256"] != content_sha:
+                    raise Conflict()
+                content_row = self.db.execute(
+                    "SELECT raw_retention,normalized_text,normalized_sha256 FROM source_contents "
+                    "WHERE source_id=? AND version_id=?",
+                    (sid, vid),
+                ).fetchone()
+                if content_row is None:
+                    # Metadata-only version from version(...): refuse to
+                    # change its evidence semantics or upgrade it implicitly.
+                    raise Conflict()
+                if content_row["raw_retention"] != raw_retention:
+                    raise Conflict()
+                marker = self.db.execute(
+                    "SELECT ingest_mode,raw_retention,anchors_manifest_sha256 "
+                    "FROM source_ingest_meta WHERE source_id=? AND version_id=?",
+                    (sid, vid),
+                ).fetchone()
+                if (marker is None or marker["ingest_mode"] != "ingested"
+                        or marker["raw_retention"] != raw_retention
+                        or marker["anchors_manifest_sha256"] != manifest_sha):
+                    raise InvariantViolation()
+                if content_row["normalized_sha256"] != content_sha:
+                    raise InvariantViolation()
+                if raw_retention == "allowed":
+                    if content_row["normalized_text"] != normalized:
+                        raise InvariantViolation()
+                elif content_row["normalized_text"] is not None:
+                    raise InvariantViolation()
+                stored_anchors = self.db.execute(
+                    "SELECT anchor,paragraph_index,paragraph_sha256 FROM source_anchors "
+                    "WHERE source_id=? AND version_id=? ORDER BY paragraph_index",
+                    (sid, vid),
+                ).fetchall()
+                if len(stored_anchors) != len(anchors):
+                    raise InvariantViolation()
+                for expected, got in zip(anchors, stored_anchors):
+                    if (got["anchor"] != expected["anchor"]
+                            or got["paragraph_index"] != expected["paragraph_index"]
+                            or got["paragraph_sha256"] != expected["paragraph_sha256"]):
+                        raise InvariantViolation()
+                return safe_result(old["version_order"], existing=True)
+            order = self.db.execute(
+                "SELECT COALESCE(MAX(version_order),0)+1 FROM source_versions WHERE source_id=?",
+                (sid,),
+            ).fetchone()[0]
+            now = _now()
+            self.db.execute(
+                "INSERT INTO source_versions(source_id,version_id,version_order,source_ref,content_sha256,created_at_ms) "
+                "VALUES(?,?,?,?,?,?)",
+                (sid, vid, order, source_ref, content_sha, now),
+            )
+            self.db.execute(
+                "INSERT INTO source_contents(source_id,version_id,raw_retention,normalized_text,normalized_sha256,created_at_ms) "
+                "VALUES(?,?,?,?,?,?)",
+                (sid, vid, raw_retention, stored_text, content_sha, now),
+            )
+            # Immutable ingest marker + ordered anchor manifest digest: binds
+            # this version to raw_retention and the exact anchors even when
+            # raw text is not retained (raw_retention='denied').
+            self.db.execute(
+                "INSERT INTO source_ingest_meta(source_id,version_id,ingest_mode,raw_retention,"
+                "anchors_manifest_sha256,created_at_ms) VALUES(?,?,'ingested',?,?,?)",
+                (sid, vid, raw_retention, manifest_sha, now),
+            )
+            for item in anchors:
+                self.db.execute(
+                    "INSERT INTO source_anchors(source_id,version_id,anchor,paragraph_index,paragraph_sha256) "
+                    "VALUES(?,?,?,?,?)",
+                    (sid, vid, item["anchor"], item["paragraph_index"], item["paragraph_sha256"]),
+                )
+            return safe_result(order, existing=False)
+
+        return self._write("source.ingest", data, idempotency_key, actor, op,
+                           subject_type="source", subject_id=sid)
+
+    def list_anchors(self, source_id: str, version_id: str, *, actor: str = "local"):
+        """List paragraph anchor metadata for one source version (no raw text).
+
+        Ingested versions are re-verified end to end before returning
+        metadata: tampered content/paragraph digests or missing content/anchor
+        rows raise ``InvariantViolation``.  Metadata-only versions return ``[]``.
+        """
+        sid, vid = self._id(source_id), self._id(version_id)
+        self._id(actor)
+        try:
+            with self._snapshot():
+                exists = self.db.execute(
+                    "SELECT content_sha256 FROM source_versions WHERE source_id=? AND version_id=?",
+                    (sid, vid),
+                ).fetchone()
+                if exists is None:
+                    raise NotFound()
+                state = self._ingested_version_state(sid, vid, exists["content_sha256"])
+                if state is None:
+                    return []
+                return [
+                    {
+                        "anchor": item["anchor"],
+                        "paragraph_index": item["paragraph_index"],
+                        "paragraph_sha256": item["paragraph_sha256"],
+                    }
+                    for item in state["anchors"]
+                ]
+        except NMLError:
+            raise
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaMismatch() from None
+            raise StorageFailure() from None
+        except sqlite3.Error:
+            raise StorageFailure() from None
+
+    def get_paragraphs(self, source_id: str, version_id: str, *, actor: str = "local"):
+        """Return retained normalized paragraphs for an ingested source version.
+
+        Requires an active source and a current actor grant.  Fails closed
+        (typed ``NMLError``) when the version is metadata-only, raw retention
+        was denied (text was never stored), or stored text/anchors disagree
+        with ``content_sha256``.
+        """
+        sid, vid, actor = self._id(source_id), self._id(version_id), self._id(actor)
+        try:
+            with self._snapshot():
+                version = self.db.execute(
+                    "SELECT v.content_sha256,s.lifecycle FROM source_versions v "
+                    "JOIN sources s ON s.source_id=v.source_id "
+                    "WHERE v.source_id=? AND v.version_id=?",
+                    (sid, vid),
+                ).fetchone()
+                if version is None:
+                    raise NotFound()
+                if version["lifecycle"] != "active":
+                    raise Conflict()
+                grant_row = self.db.execute(
+                    "SELECT granted FROM source_grants WHERE source_id=? AND principal=?",
+                    (sid, actor),
+                ).fetchone()
+                if grant_row is None or grant_row["granted"] != 1:
+                    raise Unauthorized()
+                state = self._ingested_version_state(sid, vid, version["content_sha256"])
+                if state is None:
+                    # Metadata-only version: no ingested text/anchors.
+                    raise NotFound()
+                if state["raw_retention"] == "denied":
+                    # Text was intentionally not retained; only hashes/anchors.
+                    raise NotFound()
+                paragraphs = state["paragraphs"]
+                if paragraphs is None:
+                    raise InvariantViolation()
+                result: list[dict[str, Any]] = []
+                for idx, (item, paragraph) in enumerate(zip(state["anchors"], paragraphs)):
+                    result.append({
+                        "anchor": item["anchor"],
+                        "paragraph_index": idx,
+                        "paragraph_sha256": item["paragraph_sha256"],
+                        "text": paragraph,
+                    })
+                return result
+        except NMLError:
+            raise
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaMismatch() from None
+            raise StorageFailure() from None
+        except sqlite3.Error:
+            raise StorageFailure() from None
 
     def list_versions(self, source_id: str):
         sid = self._id(source_id)
@@ -1351,6 +2110,9 @@ class SourceRepository:
             ).fetchone()
             if version_row is None:
                 raise NotFound()
+            # Ingested versions must be internally consistent before any new
+            # candidate (with or without payload evidence) can reference them.
+            self._verify_version_integrity(sid, vid, version_row["content_sha256"])
             now = _now()
             self.db.execute(
                 "INSERT INTO candidates(candidate_id,source_id,version_id,payload_json,payload_sha256,created_at_ms) "
@@ -1365,6 +2127,11 @@ class SourceRepository:
                         if isinstance(item.get(key), str) and item[key].strip():
                             locator = item[key].strip()
                             break
+                    if locator is None and isinstance(item.get("anchors"), list):
+                        for value in item["anchors"]:
+                            if isinstance(value, str) and value.strip():
+                                locator = value.strip()
+                                break
                     if locator is None:
                         locator = f"evidence-{index}"
                     rows_to_insert.append((
@@ -1372,7 +2139,25 @@ class SourceRepository:
                         locator[:2048], item["_version_sha"],
                     ))
             else:
-                rows_to_insert.append((sid, vid, "candidate", version_row["content_sha256"]))
+                # Auto-evidence: metadata-only versions keep the historical
+                # "candidate" locator; ingested versions bind the first
+                # registered paragraph anchor so default evidence also points
+                # at a real anchor.  Ingested versions whose anchors are
+                # missing/corrupt fail closed via _register_anchors_for() and
+                # must never fall back to metadata-only behaviour.
+                known_anchors = self._register_anchors_for(sid, vid)
+                if known_anchors is None:
+                    default_locator = "candidate"
+                else:
+                    anchor_row = self.db.execute(
+                        "SELECT anchor FROM source_anchors WHERE source_id=? AND version_id=? "
+                        "ORDER BY paragraph_index LIMIT 1",
+                        (sid, vid),
+                    ).fetchone()
+                    if anchor_row is None:
+                        raise InvariantViolation()
+                    default_locator = anchor_row["anchor"]
+                rows_to_insert.append((sid, vid, default_locator, version_row["content_sha256"]))
             for index, (ev_sid, ev_vid, locator, ev_sha) in enumerate(rows_to_insert):
                 self.db.execute(
                     "INSERT INTO candidate_evidence(candidate_id,evidence_no,source_id,version_id,locator,evidence_sha256) "
@@ -2049,6 +2834,175 @@ class SourceRepository:
         return self._write("index.rebuild", data, idempotency_key, actor, op,
                            subject_type="index", subject_id="search_index")
 
+    # ------------------------------------------------------------ pipeline runs
+    _PIPELINE_RUN_COLUMNS = (
+        "run_id,source_id,version_id,status,config_sha256,report_json,report_sha256,created_at_ms"
+    )
+
+    def _pipeline_run_dict(self, row) -> dict[str, Any]:
+        if row is None:
+            raise InvariantViolation()
+        try:
+            report = json.loads(row["report_json"])
+            canonical = _canonical_json(report)
+        except (ValueError, TypeError, NMLError):
+            raise InvariantViolation() from None
+        if not isinstance(report, dict) or canonical != row["report_json"]:
+            raise InvariantViolation()
+        if _digest(row["report_json"]) != row["report_sha256"]:
+            raise InvariantViolation()
+        return {
+            "run_id": row["run_id"],
+            "source_id": row["source_id"],
+            "version_id": row["version_id"],
+            "status": row["status"],
+            "config_sha256": row["config_sha256"],
+            "report": report,
+            "report_sha256": row["report_sha256"],
+            "created_at_ms": row["created_at_ms"],
+        }
+
+    def save_pipeline_run(self, run_id: str, source_id: str, version_id: str,
+                          status: str, report: dict[str, Any], *,
+                          config_sha256: str | None = None, actor: str = "local",
+                          idempotency_key: str | None = None):
+        """Persist one pipeline run record bound to an exact source version.
+
+        ``status`` is one of ``completed``, ``completed_with_rejections``,
+        ``failed``, ``dry_run``, ``blocked``, ``partial`` (``success``/
+        ``error``/``ok`` are accepted aliases for thin orchestrators).
+        ``report`` must be
+        a JSON-safe object without raw text or host absolute paths; it is
+        stored as canonical JSON with a digest.  Runs are insert-once: a
+        retry with identical data (same or explicit idempotency key) returns
+        the stored result with ``existing: True``; any differing data for an
+        existing ``run_id`` or a reused key raises ``Conflict``.  When
+        ``idempotency_key`` is omitted a deterministic key derived from
+        ``run_id`` is used.
+        """
+        rid, sid, vid = self._id(run_id), self._id(source_id), self._id(version_id)
+        if not isinstance(status, str) or status not in _PIPELINE_RUN_STATUSES:
+            raise InvalidInput()
+        if config_sha256 is not None:
+            if not isinstance(config_sha256, str) or not _SHA.fullmatch(config_sha256):
+                raise InvalidInput()
+        if not isinstance(report, dict):
+            raise InvalidInput()
+        _check_report_tree(report)
+        report_json = _canonical_json(report)
+        if len(report_json) > _MAX_JSON_CHARS:
+            raise InvalidInput()
+        report_sha = _digest(report_json)
+        if idempotency_key is None:
+            if len(rid) <= 115:
+                idempotency_key = "pipeline.run:" + rid
+            else:
+                idempotency_key = "pipeline.run:" + hashlib.sha256(rid.encode("utf-8")).hexdigest()[:32]
+        data = {
+            "run_id": rid,
+            "source_id": sid,
+            "version_id": vid,
+            "status": status,
+            "config_sha256": config_sha256,
+            "report": report,
+        }
+
+        def op():
+            existing = self.db.execute(
+                f"SELECT {self._PIPELINE_RUN_COLUMNS} FROM pipeline_runs WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            if existing is not None:
+                if (existing["source_id"] == sid and existing["version_id"] == vid
+                        and existing["status"] == status
+                        and existing["config_sha256"] == config_sha256
+                        and existing["report_json"] == report_json
+                        and existing["report_sha256"] == report_sha):
+                    result = self._pipeline_run_dict(existing)
+                    result["existing"] = True
+                    return result
+                raise Conflict()
+            version_row = self.db.execute(
+                "SELECT 1 FROM source_versions WHERE source_id=? AND version_id=?",
+                (sid, vid),
+            ).fetchone()
+            if version_row is None:
+                raise NotFound()
+            now = _now()
+            self.db.execute(
+                "INSERT INTO pipeline_runs(run_id,source_id,version_id,status,config_sha256,report_json,report_sha256,created_at_ms) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (rid, sid, vid, status, config_sha256, report_json, report_sha, now),
+            )
+            return {
+                "run_id": rid,
+                "source_id": sid,
+                "version_id": vid,
+                "status": status,
+                "config_sha256": config_sha256,
+                "report": json.loads(report_json),
+                "report_sha256": report_sha,
+                "created_at_ms": now,
+                "existing": False,
+            }
+
+        return self._write("pipeline.run.save", data, idempotency_key, actor, op,
+                           subject_type="pipeline_run", subject_id=rid)
+
+    def get_pipeline_run(self, run_id: str):
+        rid = self._id(run_id)
+        try:
+            with self._snapshot():
+                row = self.db.execute(
+                    f"SELECT {self._PIPELINE_RUN_COLUMNS} FROM pipeline_runs WHERE run_id=?",
+                    (rid,),
+                ).fetchone()
+                if row is None:
+                    raise NotFound()
+                return self._pipeline_run_dict(row)
+        except NMLError:
+            raise
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaMismatch() from None
+            raise StorageFailure() from None
+        except sqlite3.Error:
+            raise StorageFailure() from None
+
+    def list_pipeline_runs(self, source_id: str | None = None, version_id: str | None = None):
+        """List safe pipeline run summaries (metadata and digests, no report body)."""
+        sid = None if source_id is None else self._id(source_id)
+        vid = None if version_id is None else self._id(version_id)
+        try:
+            with self._snapshot():
+                clauses: list[str] = []
+                params: list[Any] = []
+                if sid is not None:
+                    clauses.append("source_id=?")
+                    params.append(sid)
+                if vid is not None:
+                    clauses.append("version_id=?")
+                    params.append(vid)
+                sql = (
+                    "SELECT run_id,source_id,version_id,status,config_sha256,report_sha256,created_at_ms "
+                    "FROM pipeline_runs"
+                )
+                if clauses:
+                    sql += " WHERE " + " AND ".join(clauses)
+                sql += " ORDER BY created_at_ms,run_id"
+                rows = self.db.execute(sql, params).fetchall()
+                return [dict(row) for row in rows]
+        except NMLError:
+            raise
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaMismatch() from None
+            raise StorageFailure() from None
+        except sqlite3.Error:
+            raise StorageFailure() from None
+
     # -------------------------------------------------------------- audit/status
     def list_events(self, *, limit: int = 100, event_type: str | None = None,
                     subject_type: str | None = None, subject_id: str | None = None):
@@ -2138,7 +3092,9 @@ class SourceRepository:
         }
         index_info: dict[str, Any] = {"ok": False, "state": "missing"}
         try:
-            with self._snapshot():
+            # doctor stays a read-only reporter: it must run even when a
+            # protection trigger is missing so it can report schema_triggers.
+            with self._snapshot(validate_triggers=False):
                 try:
                     integrity = self.db.execute("PRAGMA integrity_check").fetchall()
                     if [tuple(r) for r in integrity] != [("ok",)]:
@@ -2169,14 +3125,12 @@ class SourceRepository:
                     if actual_cols != columns:
                         add_issue("schema_tables")
                         schema_ok = False
-                triggers = {
-                    row[0] for row in self.db.execute(
-                        "SELECT name FROM sqlite_master WHERE type='trigger'"
-                    ).fetchall()
-                }
-                for trigger in _REQUIRED_TRIGGERS:
-                    if trigger not in triggers:
-                        add_issue("schema_triggers")
+                # Same normalized definition check used by open/runtime
+                # gates: missing or weakened/altered triggers are reported.
+                try:
+                    self._validate_required_triggers()
+                except SchemaMismatch:
+                    add_issue("schema_triggers")
                 indexes = {
                     row[0] for row in self.db.execute(
                         "SELECT name FROM sqlite_master WHERE type='index'"
@@ -2251,6 +3205,190 @@ class SourceRepository:
                                 r[0] for r in self.db.execute("SELECT source_id FROM sources").fetchall()
                             }:
                                 add_issue("orphan_version")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "source_contents" in tables and "source_anchors" in tables:
+                    try:
+                        version_shas = {
+                            (r["source_id"], r["version_id"]): r["content_sha256"]
+                            for r in self.db.execute(
+                                "SELECT source_id,version_id,content_sha256 FROM source_versions"
+                            ).fetchall()
+                        }
+                        content_rows: dict[tuple[str, str], Any] = {}
+                        for row in self.db.execute(
+                            "SELECT source_id,version_id,raw_retention,normalized_text,"
+                            "normalized_sha256,created_at_ms FROM source_contents"
+                        ).fetchall():
+                            key = (row["source_id"], row["version_id"])
+                            content_rows[key] = row
+                            version_sha = version_shas.get(key)
+                            if version_sha is None:
+                                add_issue("source_content")
+                                continue
+                            if row["raw_retention"] not in _RAW_RETENTIONS:
+                                add_issue("source_content")
+                                continue
+                            if (not isinstance(row["normalized_sha256"], str)
+                                    or row["normalized_sha256"] != version_sha):
+                                add_issue("source_content")
+                            if not _is_int(row["created_at_ms"]):
+                                add_issue("source_content")
+                            if row["raw_retention"] == "denied":
+                                if row["normalized_text"] is not None:
+                                    add_issue("source_content")
+                            else:
+                                stored_text = row["normalized_text"]
+                                if not isinstance(stored_text, str):
+                                    add_issue("source_content")
+                                else:
+                                    try:
+                                        normalized_again, _paras = _normalize_source_text(stored_text)
+                                        if normalized_again != stored_text or _digest(stored_text) != version_sha:
+                                            add_issue("source_content")
+                                    except NMLError:
+                                        add_issue("source_content")
+                        anchors_by_key: dict[tuple[str, str], list[Any]] = {}
+                        for row in self.db.execute(
+                            "SELECT source_id,version_id,anchor,paragraph_index,paragraph_sha256 "
+                            "FROM source_anchors ORDER BY source_id,version_id,paragraph_index"
+                        ).fetchall():
+                            key = (row["source_id"], row["version_id"])
+                            anchors_by_key.setdefault(key, []).append(row)
+                            if key not in version_shas:
+                                add_issue("source_anchors")
+                        for key, rows in anchors_by_key.items():
+                            if key not in content_rows:
+                                add_issue("source_anchors")
+                                continue
+                            content_row = content_rows[key]
+                            paragraphs: list[str] | None = None
+                            if (content_row["raw_retention"] == "allowed"
+                                    and isinstance(content_row["normalized_text"], str)):
+                                try:
+                                    _norm, paragraphs = _normalize_source_text(content_row["normalized_text"])
+                                except NMLError:
+                                    paragraphs = None
+                            if paragraphs is not None and len(rows) != len(paragraphs):
+                                add_issue("source_anchors")
+                            for idx, row in enumerate(rows):
+                                if row["anchor"] != f"p{idx + 1:04d}" or row["paragraph_index"] != idx:
+                                    add_issue("source_anchors")
+                                sha_value = row["paragraph_sha256"]
+                                if not isinstance(sha_value, str) or not _SHA.fullmatch(sha_value):
+                                    add_issue("source_anchors")
+                                elif (paragraphs is not None and idx < len(paragraphs)
+                                      and sha_value != _digest(paragraphs[idx])):
+                                    add_issue("source_anchors")
+                        for key in content_rows:
+                            if not anchors_by_key.get(key):
+                                add_issue("source_anchors")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if ("source_ingest_meta" in tables and "source_versions" in tables
+                        and "source_contents" in tables and "source_anchors" in tables):
+                    try:
+                        versions = {
+                            (r["source_id"], r["version_id"]): r["content_sha256"]
+                            for r in self.db.execute(
+                                "SELECT source_id,version_id,content_sha256 FROM source_versions"
+                            ).fetchall()
+                        }
+                        content_by_key = {
+                            (r["source_id"], r["version_id"]): r
+                            for r in self.db.execute(
+                                "SELECT source_id,version_id,raw_retention FROM source_contents"
+                            ).fetchall()
+                        }
+                        anchors_map: dict[tuple[str, str], list[Any]] = {}
+                        for row in self.db.execute(
+                            "SELECT source_id,version_id,anchor,paragraph_index,paragraph_sha256 "
+                            "FROM source_anchors ORDER BY source_id,version_id,paragraph_index"
+                        ).fetchall():
+                            anchors_map.setdefault((row["source_id"], row["version_id"]), []).append(row)
+                        markers: dict[tuple[str, str], Any] = {}
+                        for row in self.db.execute(
+                            "SELECT source_id,version_id,ingest_mode,raw_retention,"
+                            "anchors_manifest_sha256,created_at_ms FROM source_ingest_meta"
+                        ).fetchall():
+                            key = (row["source_id"], row["version_id"])
+                            markers[key] = row
+                            if key not in versions:
+                                add_issue("source_ingest")
+                                continue
+                            if row["ingest_mode"] not in ("ingested", "metadata_only"):
+                                add_issue("source_ingest")
+                                continue
+                            if not _is_int(row["created_at_ms"]):
+                                add_issue("source_ingest")
+                            content_row = content_by_key.get(key)
+                            anchor_rows = anchors_map.get(key) or []
+                            if row["ingest_mode"] == "metadata_only":
+                                if (row["raw_retention"] is not None
+                                        or row["anchors_manifest_sha256"] is not None
+                                        or content_row is not None
+                                        or anchor_rows):
+                                    add_issue("source_ingest")
+                                continue
+                            if row["raw_retention"] not in _RAW_RETENTIONS:
+                                add_issue("source_ingest")
+                                continue
+                            manifest = row["anchors_manifest_sha256"]
+                            if not isinstance(manifest, str) or not _SHA.fullmatch(manifest):
+                                add_issue("source_ingest")
+                            if content_row is None:
+                                add_issue("source_content")
+                                add_issue("source_ingest")
+                            elif content_row["raw_retention"] != row["raw_retention"]:
+                                add_issue("source_ingest")
+                            if not anchor_rows:
+                                add_issue("source_anchors")
+                                add_issue("source_ingest")
+                            else:
+                                computed = _anchors_manifest_sha(
+                                    key[0], key[1], versions[key], row["raw_retention"],
+                                    [dict(a) for a in anchor_rows],
+                                )
+                                if manifest != computed:
+                                    add_issue("source_anchors")
+                        for key in versions:
+                            if key not in markers:
+                                add_issue("source_ingest")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "pipeline_runs" in tables:
+                    try:
+                        for row in self.db.execute(
+                            "SELECT run_id,source_id,version_id,status,config_sha256,"
+                            "report_json,report_sha256,created_at_ms FROM pipeline_runs"
+                        ).fetchall():
+                            if row["status"] not in _PIPELINE_RUN_STATUSES:
+                                add_issue("pipeline_run")
+                            if row["config_sha256"] is not None and (
+                                not isinstance(row["config_sha256"], str)
+                                or not _SHA.fullmatch(row["config_sha256"])
+                            ):
+                                add_issue("pipeline_run")
+                            if not _is_int(row["created_at_ms"]):
+                                add_issue("pipeline_run")
+                            if self.db.execute(
+                                "SELECT 1 FROM source_versions WHERE source_id=? AND version_id=?",
+                                (row["source_id"], row["version_id"]),
+                            ).fetchone() is None:
+                                add_issue("pipeline_run_ref")
+                            try:
+                                parsed = json.loads(row["report_json"])
+                                canonical = _canonical_json(parsed)
+                            except Exception:
+                                add_issue("pipeline_run")
+                                continue
+                            if not isinstance(parsed, dict) or canonical != row["report_json"]:
+                                add_issue("pipeline_run")
+                            if _digest(row["report_json"]) != row["report_sha256"]:
+                                add_issue("pipeline_run")
                     except sqlite3.Error:
                         add_issue("storage_error")
 

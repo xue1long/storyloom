@@ -792,5 +792,779 @@ class FullFlowCliTests(CliTestCase):
         self.assertEqual(0, rc, text)
 
 
+class _IngestRepo:
+    """Fake repository recording ingest_text calls."""
+
+    calls = []
+    inits = []
+
+    def __init__(self, *args, initialize=True, **kwargs):
+        type(self).inits.append(initialize)
+        self._db = str(args[0]) if args else "/abs/db/nml.sqlite3"
+
+    def ingest_text(
+        self,
+        source_id,
+        version_id,
+        text,
+        *,
+        raw_retention="allowed",
+        source_ref="local-text",
+        actor="local",
+        idempotency_key=None,
+    ):
+        type(self).calls.append(
+            {
+                "source_id": source_id,
+                "version_id": version_id,
+                "text": text,
+                "raw_retention": raw_retention,
+                "source_ref": source_ref,
+                "actor": actor,
+                "idempotency_key": idempotency_key,
+            }
+        )
+        return {
+            "status": "ok",
+            "source_id": source_id,
+            "version_id": version_id,
+            "version_order": 1,
+            "source_ref": source_ref,
+            "content_sha256": _sha(text.encode("utf-8")),
+            "raw_retention": raw_retention,
+            "raw_retained": raw_retention == "allowed",
+            "anchors": [
+                {
+                    "anchor_id": "a0",
+                    "order": 1,
+                    "path": str(Path(self._db).parent / "anchor.txt"),
+                    "text": "SECRET-RAW-BODY",
+                }
+            ],
+            "paragraphs": [{"index": 0, "paragraph_text": "SECRET-RAW-BODY"}],
+            "abs_path": str(Path(self._db).parent),
+        }
+
+    def close(self):
+        pass
+
+
+class SourceIngestCliTests(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        _IngestRepo.calls = []
+        _IngestRepo.inits = []
+
+    def test_ingest_allowed_and_denied_summary_is_safe(self):
+        text = self.write(
+            "source.txt", b"Synthetic paragraph one.\n\nSynthetic paragraph two.\n"
+        )
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", _IngestRepo):
+            rc, payload, out_text = self.cli(
+                "source", "ingest", "src-1", "v1", "--text-file", text, "--key", "k1"
+            )
+            self.assertEqual(0, rc, out_text)
+            self.assertEqual("ok", payload["status"])
+            result = payload["result"]
+            self.assertEqual("src-1", result["source_id"])
+            self.assertEqual("v1", result["version_id"])
+            self.assertEqual(1, result["version_order"])
+            self.assertTrue(result["raw_retained"])
+            self.assertEqual("local-text", result["source_ref"])
+            self.assertEqual(1, len(result["anchors"]))
+            self.assertEqual("a0", result["anchors"][0]["anchor_id"])
+            # Raw source text and host paths never appear in ingest output.
+            self.assertNotIn("SECRET-RAW-BODY", out_text)
+            self.assertNotIn("Synthetic paragraph one", out_text)
+            self.assertNotIn(str(self.tmp), out_text)
+            self.assertNotIn("paragraphs", result)
+            call = _IngestRepo.calls[0]
+            self.assertEqual(
+                "Synthetic paragraph one.\n\nSynthetic paragraph two.\n", call["text"]
+            )
+            self.assertEqual("allowed", call["raw_retention"])
+            self.assertEqual("local-text", call["source_ref"])
+            self.assertEqual("local", call["actor"])
+            self.assertEqual("k1", call["idempotency_key"])
+            self.assertEqual([True], _IngestRepo.inits)
+
+            # Flat command, denied raw retention, explicit source ref.
+            rc, payload, out_text = self.cli(
+                "ingest", "src-2", "v1", "--text-file", text,
+                "--raw-retention", "denied", "--source-ref", "synthetic://ref/2",
+                "--key", "k2",
+            )
+            self.assertEqual(0, rc, out_text)
+            self.assertFalse(payload["result"]["raw_retained"])
+            self.assertEqual("denied", _IngestRepo.calls[1]["raw_retention"])
+            self.assertEqual("synthetic://ref/2", _IngestRepo.calls[1]["source_ref"])
+            self.assertEqual("k2", _IngestRepo.calls[1]["idempotency_key"])
+
+    def test_ingest_reads_text_from_stdin(self):
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", _IngestRepo):
+            rc, payload, out_text = self.cli(
+                "ingest", "src-1", "v1", "--text-file", "-", "--key", "k1",
+                stdin_text="Synthetic stdin body.",
+            )
+        self.assertEqual(0, rc, out_text)
+        self.assertEqual("Synthetic stdin body.", _IngestRepo.calls[0]["text"])
+        self.assertNotIn("Synthetic stdin body", out_text)
+
+    def test_ingest_invalid_input_rejected_before_repository(self):
+        missing = str(self.tmp / "missing.txt")
+        utf8 = self.write("bad.txt", b"\xff\xfe\x00\x01")
+        huge = self.write("huge.txt", b"a" * (nml_cli.MAX_INPUT_TEXT_BYTES + 10))
+        secret = self.write("secret.txt", "TOP-SECRET-INGEST-BODY")
+        cases = [
+            ((missing,), "invalid_input"),
+            ((utf8,), "invalid_input"),
+            ((huge,), "input_too_large"),
+            ((secret, "--raw-retention", "maybe"), "invalid_args"),
+        ]
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", _IngestRepo):
+            for index, (extra, code) in enumerate(cases):
+                rc, payload, out_text = self.cli(
+                    "ingest", "src-1", "v1", "--text-file", extra[0],
+                    *extra[1:], "--key", f"k{index}",
+                )
+                self.assert_safe_error(rc, payload, out_text, codes=(code,))
+                self.assertNotIn("TOP-SECRET-INGEST-BODY", out_text)
+                self.assertNotIn("missing.txt", out_text)
+                self.assertNotIn("secret.txt", out_text)
+        self.assertEqual([], _IngestRepo.calls)
+        self.assertFalse(Path(self.db).exists())
+
+        # Missing --key is rejected without touching the database.
+        secret_text = self.write("ok.txt", "Synthetic")
+        rc, payload, out_text = self.cli(
+            "ingest", "src-1", "v1", "--text-file", secret_text
+        )
+        self.assert_safe_error(rc, payload, out_text, codes=("invalid_args",))
+        self.assertFalse(Path(self.db).exists())
+
+    def test_ingest_unsupported_when_repository_lacks_method(self):
+        class NoIngestRepo:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        text = self.write("source.txt", "Synthetic text")
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", NoIngestRepo):
+            rc, payload, out_text = self.cli(
+                "ingest", "src-1", "v1", "--text-file", text, "--key", "k1"
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+    def test_anchors_and_paragraphs_readonly_dispatch(self):
+        class SliceRepo:
+            inits = []
+
+            def __init__(self, *args, initialize=True, **kwargs):
+                type(self).inits.append(initialize)
+
+            def list_anchors(self, source_id, version_id, *, actor="local"):
+                return [
+                    {
+                        "anchor_id": "a0",
+                        "order": 1,
+                        "source_id": source_id,
+                        "version_id": version_id,
+                        "actor": actor,
+                        "note": str(Path(self._db).parent / "nested.txt"),
+                    }
+                ]
+
+            def get_paragraphs(self, source_id, version_id, *, actor="local"):
+                return [
+                    {
+                        "paragraph_index": 0,
+                        "source_id": source_id,
+                        "version_id": version_id,
+                        "text": "Synthetic paragraph body.",
+                    }
+                ]
+
+            def close(self):
+                pass
+
+        def factory(db_path, **kwargs):
+            repo = SliceRepo(db_path, **kwargs)
+            repo._db = db_path
+            return repo
+
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", factory):
+            rc, payload, out_text = self.cli("source", "anchors", "src-1", "v1")
+            self.assertEqual(0, rc, out_text)
+            anchor = payload["result"][0]
+            self.assertEqual("a0", anchor["anchor_id"])
+            self.assertEqual("local", anchor["actor"])
+            self.assertEqual("nested.txt", anchor["note"])
+            self.assertNotIn(str(self.tmp), out_text)
+
+            rc, payload, out_text = self.cli("paragraphs", "src-1", "v1")
+            self.assertEqual(0, rc, out_text)
+            self.assertEqual(
+                "Synthetic paragraph body.", payload["result"][0]["text"]
+            )
+        self.assertEqual([False, False], SliceRepo.inits)
+
+    def test_anchors_and_paragraphs_missing_method_and_missing_db(self):
+        class EmptyRepo:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", EmptyRepo):
+            for command in (("anchors", "s", "v"), ("paragraphs", "s", "v")):
+                rc, payload, out_text = self.cli(*command)
+                self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+        for command in (
+            ("source", "anchors", "src-1", "v1"),
+            ("source", "paragraphs", "src-1", "v1"),
+        ):
+            rc, payload, out_text = self.cli(*command)
+            self.assert_safe_error(rc, payload, out_text, codes=("not_found",))
+            self.assertFalse(Path(self.db).exists(), command)
+
+
+class _FakePipelineModule:
+    def __init__(self, report=None, *, exc=None, provider_mode="positional"):
+        self.report = (
+            report
+            if report is not None
+            else {
+                "status": "ok",
+                "ok": True,
+                "run_id": "run-1",
+                "source_id": "src-1",
+                "version_id": "v1",
+                "steps": [{"stage": "extract", "status": "ok"}],
+                "raw_text": "SECRET-RAW-PIPELINE-BODY",
+                "full_text": "SECRET-RAW-PIPELINE-BODY",
+                "report_path": str(Path(__file__).resolve().parent / "report.json"),
+            }
+        )
+        self.exc = exc
+        self.calls = []
+        module = self
+
+        if provider_mode == "positional":
+            class OfflineFixtureExtractProvider:
+                def __init__(self, fixture):
+                    module.calls.append(("extract_provider", fixture))
+                    self.fixture = fixture
+
+            class OfflineFixtureDistillProvider:
+                def __init__(self, fixture):
+                    module.calls.append(("distill_provider", fixture))
+                    self.fixture = fixture
+        else:
+            class OfflineFixtureExtractProvider:
+                def __init__(self, *, fixture):
+                    module.calls.append(("extract_provider", fixture))
+                    self.fixture = fixture
+
+            class OfflineFixtureDistillProvider:
+                def __init__(self, *, fixture):
+                    module.calls.append(("distill_provider", fixture))
+                    self.fixture = fixture
+
+        self.OfflineFixtureExtractProvider = OfflineFixtureExtractProvider
+        self.OfflineFixtureDistillProvider = OfflineFixtureDistillProvider
+
+    def run_pipeline(
+        self,
+        repository,
+        source_id,
+        version_id,
+        extract_provider,
+        distill_provider,
+        **kwargs,
+    ):
+        self.calls.append(
+            {
+                "repository": repository,
+                "source_id": source_id,
+                "version_id": version_id,
+                "extract_fixture": extract_provider.fixture,
+                "distill_fixture": distill_provider.fixture,
+                "kwargs": kwargs,
+            }
+        )
+        if self.exc is not None:
+            raise self.exc
+        return dict(self.report)
+
+
+class PipelineCliTests(CliTestCase):
+    def _fixtures(self):
+        extract = self.write("extract.json", {"candidates": [{"title": "Synthetic"}]})
+        distill = self.write("distill.json", {"drafts": [{"title": "Synthetic draft"}]})
+        return extract, distill
+
+    def test_dry_run_does_not_require_key_or_write(self):
+        # Dry-run against a missing database is fail-closed and creates nothing.
+        extract, distill = self._fixtures()
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--dry-run",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("not_found",))
+        self.assertFalse(Path(self.db).exists())
+        self.assertEqual([], [c for c in module.calls if isinstance(c, dict)])
+
+        # With an existing database the dry-run runs read-only and needs no key.
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill,
+                "--run-id", "run-1", "--dry-run",
+            )
+        self.assertEqual(0, rc, out_text)
+        self.assertEqual("ok", payload["status"])
+        self.assertEqual("run-1", payload["result"]["run_id"])
+        # Raw text fields and absolute host paths are stripped from the report.
+        self.assertNotIn("SECRET-RAW-PIPELINE-BODY", out_text)
+        self.assertNotIn("raw_text", payload["result"])
+        self.assertNotIn(str(self.tmp), out_text)
+        self.assertEqual("report.json", payload["result"]["report_path"])
+        call = [c for c in module.calls if isinstance(c, dict)][0]
+        self.assertEqual("src-1", call["source_id"])
+        self.assertEqual("v1", call["version_id"])
+        self.assertEqual({"candidates": [{"title": "Synthetic"}]}, call["extract_fixture"])
+        self.assertEqual({"drafts": [{"title": "Synthetic draft"}]}, call["distill_fixture"])
+        self.assertTrue(call["kwargs"]["dry_run"])
+        self.assertIsNone(call["kwargs"]["idempotency_key"])
+        self.assertEqual("run-1", call["kwargs"]["run_id"])
+        self.assertEqual("local", call["kwargs"]["actor"])
+
+    def test_pipeline_run_requires_key_unless_dry_run(self):
+        extract, distill = self._fixtures()
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill,
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("invalid_args",))
+        self.assertEqual([], module.calls)
+        self.assertFalse(Path(self.db).exists())
+
+    def test_pipeline_run_with_key_dispatches_and_never_approves(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        extract, distill = self._fixtures()
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill,
+                "--run-id", "run-7", "--key", "pipe-1",
+            )
+        self.assertEqual(0, rc, out_text)
+        self.assertEqual("ok", payload["status"])
+        call = [c for c in module.calls if isinstance(c, dict)][0]
+        self.assertFalse(call["kwargs"]["dry_run"])
+        self.assertEqual("pipe-1", call["kwargs"]["idempotency_key"])
+        self.assertEqual("run-7", call["kwargs"]["run_id"])
+        # No approval command is ever invoked by the pipeline CLI path.
+        rc, payload, _ = self.cli("card", "show", "any-card")
+        self.assertEqual(2, rc)
+        self.assertEqual("not_found", payload["error_code"])
+        self.assertNotIn("approved", out_text)
+
+    def test_pipeline_keyword_only_provider_constructor_supported(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        extract, distill = self._fixtures()
+        module = _FakePipelineModule(provider_mode="keyword")
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill,
+                "--dry-run",
+            )
+        self.assertEqual(0, rc, out_text)
+
+    def test_pipeline_failed_blocked_and_exception_mapping(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        extract, distill = self._fixtures()
+        cases = [
+            ({"status": "blocked", "ok": False, "reasons": ["missing_anchor"]},
+             "blocked", "pipeline_blocked"),
+            ({"status": "failed", "ok": False, "stage": "extract"},
+             "error", "pipeline_failed"),
+            ({"status": "error", "ok": False}, "error", "pipeline_failed"),
+            ({"status": "ok", "ok": False}, "error", "pipeline_failed"),
+        ]
+        for report, status, code in cases:
+            module = _FakePipelineModule(report=report)
+            with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+                rc, payload, out_text = self.cli(
+                    "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                    "--extract-file", extract, "--distill-file", distill, "--key", "k",
+                )
+            self.assertEqual(2, rc, out_text)
+            self.assertEqual(status, payload["status"])
+            self.assertEqual(code, payload["error_code"])
+            self.assertFalse(payload["ok"])
+            self.assertEqual(report, payload["result"])
+
+        secret = "SECRET-EXCEPTION /abs/sensitive/path SELECT * FROM approvals"
+        module = _FakePipelineModule(exc=RuntimeError(secret))
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assertEqual(1, rc)
+        self.assertEqual("internal_error", payload["error_code"])
+        self.assertNotIn("SECRET", out_text)
+        self.assertNotIn("/abs/sensitive", out_text)
+        self.assertNotIn("SELECT", out_text)
+
+        class DomainFailure(Exception):
+            code = "invariant_violation"
+
+            def __init__(self):
+                super().__init__("SECRET-DOMAIN /abs/path")
+
+        module = _FakePipelineModule(exc=DomainFailure())
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assertEqual(2, rc)
+        self.assertEqual("blocked", payload["status"])
+        self.assertEqual("invariant_violation", payload["error_code"])
+        self.assertNotIn("SECRET", out_text)
+
+    def test_pipeline_fixture_input_validation_before_repo(self):
+        extract, distill = self._fixtures()
+        bad = self.write("bad.json", "{not json")
+        array = self.write("array.json", "[]")
+        nan = self.write("nan.json", '{"x": NaN}')
+        utf8 = self.write("utf8.json", b"\xff\xfe\x00\x01")
+        secret = self.write("secret.json", '{"secret": "TOP-SECRET-FIXTURE"')
+        huge = self.write("huge.json", b'{"x":"' + b"a" * (nml_cli.MAX_INPUT_JSON_BYTES + 10) + b'"}')
+        missing = str(self.tmp / "missing.json")
+        cases = [
+            ((bad, extract), "invalid_input"),
+            ((extract, array), "invalid_input"),
+            ((nan, extract), "invalid_input"),
+            ((utf8, extract), "invalid_input"),
+            ((secret, extract), "invalid_input"),
+            ((extract, missing), "invalid_input"),
+            ((huge, extract), "input_too_large"),
+            ((extract, huge), "input_too_large"),
+            (("-", "-"), "invalid_input"),
+        ]
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            for index, ((extract_path, distill_path), code) in enumerate(cases):
+                rc, payload, out_text = self.cli(
+                    "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                    "--extract-file", extract_path, "--distill-file", distill_path,
+                    "--key", f"k{index}",
+                )
+                self.assert_safe_error(rc, payload, out_text, codes=(code,))
+                self.assertNotIn("TOP-SECRET-FIXTURE", out_text)
+                self.assertNotIn("missing.json", out_text)
+        self.assertEqual([], module.calls)
+        self.assertFalse(Path(self.db).exists())
+
+    def test_pipeline_stdin_fixture_and_missing_module(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        distill = self.write("distill.json", {"drafts": []})
+        module = _FakePipelineModule()
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", "-", "--distill-file", distill, "--dry-run",
+                stdin_text=json.dumps({"candidates": [{"from": "stdin"}]}),
+            )
+        self.assertEqual(0, rc, out_text)
+        call = [c for c in module.calls if isinstance(c, dict)][0]
+        self.assertEqual({"candidates": [{"from": "stdin"}]}, call["extract_fixture"])
+
+        extract, distill = self._fixtures()
+        with mock.patch.object(
+            nml_cli, "_load_optional",
+            side_effect=nml_cli._CliError("unsupported", "pipeline module is not available"),
+        ):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+    def test_pipeline_missing_provider_and_missing_run_function(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        extract, distill = self._fixtures()
+
+        class NoProviderModule:
+            @staticmethod
+            def run_pipeline(*args, **kwargs):
+                raise AssertionError("must not run")
+
+        with mock.patch.object(nml_cli, "_load_optional", return_value=NoProviderModule):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+        module = _FakePipelineModule()
+        module.run_pipeline = None
+        with mock.patch.object(nml_cli, "_load_optional", return_value=module):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+    def test_pipeline_invalid_fixture_shape_is_input_error(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        extract, distill = self._fixtures()
+
+        class ShapeErrorModule:
+            class OfflineFixtureExtractProvider:
+                def __init__(self, fixture):
+                    pass
+
+            class OfflineFixtureDistillProvider:
+                def __init__(self, fixture):
+                    raise ValueError("SECRET-SHAPE-DETAIL /abs/path")
+
+            @staticmethod
+            def run_pipeline(*args, **kwargs):
+                raise AssertionError("must not run")
+
+        with mock.patch.object(nml_cli, "_load_optional", return_value=ShapeErrorModule):
+            rc, payload, out_text = self.cli(
+                "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+                "--extract-file", extract, "--distill-file", distill, "--key", "k",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("invalid_input",))
+        self.assertNotIn("SECRET-SHAPE-DETAIL", out_text)
+        self.assertNotIn("/abs/path", out_text)
+
+    def test_pipeline_show_and_list_readonly_dispatch(self):
+        class RunsRepo:
+            inits = []
+            filters = []
+
+            def __init__(self, *args, initialize=True, **kwargs):
+                type(self).inits.append(initialize)
+
+            def get_pipeline_run(self, run_id):
+                if run_id != "run-1":
+                    return None
+                return {
+                    "run_id": "run-1",
+                    "status": "ok",
+                    "source_id": "src-1",
+                    "version_id": "v1",
+                    "raw_text": "SECRET-RAW-RUN",
+                    "artifact": str(Path(self._db).parent / "report.json"),
+                }
+
+            def list_pipeline_runs(self, source_id=None, version_id=None):
+                type(self).filters.append((source_id, version_id))
+                return [{"run_id": "run-1", "source_id": source_id, "version_id": version_id}]
+
+            def close(self):
+                pass
+
+        def factory(db_path, **kwargs):
+            repo = RunsRepo(db_path, **kwargs)
+            repo._db = db_path
+            return repo
+
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", factory):
+            rc, payload, out_text = self.cli("pipeline", "show", "run-1")
+            self.assertEqual(0, rc, out_text)
+            self.assertEqual("run-1", payload["result"]["run_id"])
+            self.assertEqual("report.json", payload["result"]["artifact"])
+            self.assertNotIn("SECRET-RAW-RUN", out_text)
+            self.assertNotIn(str(self.tmp), out_text)
+
+            rc, payload, out_text = self.cli("pipeline", "show", "run-missing")
+            self.assert_safe_error(rc, payload, out_text, codes=("not_found",))
+
+            rc, payload, out_text = self.cli(
+                "pipeline", "list", "--source-id", "src-1", "--version-id", "v1"
+            )
+            self.assertEqual(0, rc, out_text)
+            self.assertEqual(
+                [{"run_id": "run-1", "source_id": "src-1", "version_id": "v1"}],
+                payload["result"],
+            )
+            rc, payload, out_text = self.cli("pipeline", "list")
+            self.assertEqual(0, rc, out_text)
+        self.assertEqual([False, False, False, False], RunsRepo.inits)
+        self.assertEqual([("src-1", "v1"), (None, None)], RunsRepo.filters)
+
+    def test_pipeline_show_list_missing_method_missing_db_and_bad_args(self):
+        class EmptyRepo:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", EmptyRepo):
+            for command in (("pipeline", "show", "r1"), ("pipeline", "list")):
+                rc, payload, out_text = self.cli(*command)
+                self.assert_safe_error(rc, payload, out_text, codes=("unsupported",))
+
+        for command in (("pipeline", "show", "r1"), ("pipeline", "list")):
+            rc, payload, out_text = self.cli(*command)
+            self.assert_safe_error(rc, payload, out_text, codes=("not_found",))
+            self.assertFalse(Path(self.db).exists(), command)
+
+        for command in (
+            ("pipeline",),
+            ("pipeline", "run", "--source-id", "s1"),
+            ("pipeline", "show"),
+            ("pipeline", "list", "--unknown"),
+        ):
+            rc, payload, out_text = self.cli(*command)
+            self.assert_safe_error(rc, payload, out_text, codes=("invalid_args",))
+            self.assertFalse(Path(self.db).exists(), command)
+
+
+_SOURCE_TEXT_READY = all(
+    hasattr(SourceRepository, name)
+    for name in ("ingest_text", "list_anchors", "get_paragraphs")
+)
+_PIPELINE_READY = all(
+    hasattr(SourceRepository, name)
+    for name in (
+        "ingest_text",
+        "save_pipeline_run",
+        "get_pipeline_run",
+        "list_pipeline_runs",
+    )
+)
+
+
+@unittest.skipUnless(_SOURCE_TEXT_READY, "source text ingest/anchors API not landed yet")
+class SourceTextIntegrationTests(CliTestCase):
+    def _setup(self, source_id="src-1"):
+        self.assertEqual(0, self.cli("register", source_id, "Synthetic Source", "--key", f"reg-{source_id}")[0])
+        self.assertEqual(0, self.cli("grant", source_id, "local", "--key", f"grant-{source_id}")[0])
+
+    def test_ingest_anchors_paragraphs_roundtrip(self):
+        self._setup("src-1")
+        text = self.write(
+            "sample.txt",
+            "第一段合成内容，用于测试锚点。\n\n第二段合成内容，包含另一段文字。\n",
+        )
+        rc, payload, out_text = self.cli(
+            "source", "ingest", "src-1", "v1", "--text-file", text, "--key", "ing-1"
+        )
+        self.assertEqual(0, rc, out_text)
+        result = payload["result"]
+        self.assertEqual("src-1", result.get("source_id", "src-1"))
+        self.assertEqual("v1", result.get("version_id", "v1"))
+        self.assertTrue(result.get("raw_retained", result.get("raw_retention") == "allowed"))
+        self.assertGreaterEqual(len(result.get("anchors", [])), 1)
+        self.assertNotIn(str(self.tmp), out_text)
+        self.assertNotIn("第一段合成内容", out_text)
+
+        rc, payload, out_text = self.cli("source", "anchors", "src-1", "v1")
+        self.assertEqual(0, rc, out_text)
+        anchors = payload["result"]
+        if isinstance(anchors, dict):
+            anchors = anchors.get("anchors", [])
+        self.assertGreaterEqual(len(anchors), 1)
+        self.assertNotIn(str(self.tmp), out_text)
+
+        rc, payload, out_text = self.cli("source", "paragraphs", "src-1", "v1")
+        self.assertEqual(0, rc, out_text)
+        paragraphs = payload["result"]
+        if isinstance(paragraphs, dict):
+            paragraphs = paragraphs.get("paragraphs", [])
+        self.assertGreaterEqual(len(paragraphs), 1)
+        joined = json.dumps(paragraphs, ensure_ascii=False)
+        self.assertIn("合成内容", joined)
+
+        # Denied raw retention must not claim retained raw text.
+        self._setup("src-2")
+        rc, payload, out_text = self.cli(
+            "source", "ingest", "src-2", "v1", "--text-file", text,
+            "--raw-retention", "denied", "--key", "ing-2",
+        )
+        self.assertEqual(0, rc, out_text)
+        self.assertFalse(
+            payload["result"].get("raw_retained", payload["result"].get("raw_retention") == "allowed")
+        )
+
+    def test_ingest_unknown_source_is_safe_error(self):
+        self.assertEqual(0, self.cli("register", "src-1", "S", "--key", "r")[0])
+        text = self.write("sample.txt", "合成文本")
+        rc, payload, out_text = self.cli(
+            "source", "ingest", "src-1", "v1", "--text-file", text, "--key", "ing-1"
+        )
+        self.assertEqual(2, rc, out_text)
+        self.assertIn(payload["status"], ("error", "blocked"))
+        self.assertFalse(payload["ok"])
+        self.assertNotIn("Traceback", out_text)
+        self.assertNotIn(str(self.tmp), out_text)
+
+
+@unittest.skipUnless(_PIPELINE_READY, "pipeline module/repository API not landed yet")
+class PipelineIntegrationTests(CliTestCase):
+    def test_pipeline_dry_run_and_run_show_list(self):
+        try:
+            from storyloom import pipeline as pipeline_module
+        except ImportError:
+            self.skipTest("pipeline module not landed yet")
+        if not callable(getattr(pipeline_module, "run_pipeline", None)):
+            self.skipTest("pipeline run_pipeline not available")
+
+        self.assertEqual(0, self.cli("register", "src-1", "Synthetic Source", "--key", "r")[0])
+        self.assertEqual(0, self.cli("grant", "src-1", "local", "--key", "g")[0])
+        text = self.write("sample.txt", "Synthetic paragraph one.\n\nSynthetic paragraph two.\n")
+        rc, payload, out_text = self.cli(
+            "source", "ingest", "src-1", "v1", "--text-file", text, "--key", "ing"
+        )
+        self.assertEqual(0, rc, out_text)
+        extract = self.write("extract.json", {"candidates": [], "warnings": []})
+        distill = self.write("distill.json", {"cards": []})
+
+        rc, payload, out_text = self.cli(
+            "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+            "--extract-file", extract, "--distill-file", distill, "--dry-run",
+        )
+        self.assertEqual(0, rc, out_text)
+        self.assertNotIn(str(self.tmp), out_text)
+        self.assertNotIn("Traceback", out_text)
+
+        rc, payload, out_text = self.cli(
+            "pipeline", "run", "--source-id", "src-1", "--version-id", "v1",
+            "--extract-file", extract, "--distill-file", distill,
+            "--run-id", "run-1", "--key", "run-key-1",
+        )
+        self.assertEqual(0, rc, out_text)
+        self.assertEqual("ok", payload["status"])
+
+        rc, payload, out_text = self.cli("pipeline", "show", "run-1")
+        self.assertEqual(0, rc, out_text)
+        rc, payload, out_text = self.cli("pipeline", "list", "--source-id", "src-1")
+        self.assertEqual(0, rc, out_text)
+        self.assertGreaterEqual(len(payload["result"]), 1)
+        self.assertNotIn(str(self.tmp), out_text)
+
+
 if __name__ == "__main__":
     unittest.main()

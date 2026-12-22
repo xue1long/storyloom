@@ -27,12 +27,14 @@ Exit codes
 
 Commands
 --------
-source:       register, grant, revoke, version, show, versions, list
-              (also available flat without the ``source`` prefix)
+source:       register, grant, revoke, version, ingest, anchors, paragraphs,
+              show, versions, list (also available flat without the
+              ``source`` prefix)
 candidate:    create, show, list
 card:         create, revise, show, history, archive, restore
 approval:     approve, revoke-approval
 query:        search, rebuild-index, index-status
+pipeline:     run, show, list
 diagnostics:  status, doctor
 operations:   migrate, backup, backup-verify
 
@@ -57,8 +59,10 @@ except ImportError:  # direct script execution
 
 
 MAX_INPUT_JSON_BYTES = 2_000_000
+MAX_INPUT_TEXT_BYTES = 2_000_000
 MAX_SEARCH_LIMIT = 200
 DEFAULT_ACTOR = "local"
+DEFAULT_SOURCE_REF = "local-text"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -78,6 +82,8 @@ _SAFE_MESSAGES = {
     "unhealthy_database": "database health check failed",
     "migration_blocked": "migration reported a blocking condition",
     "backup_failed": "backup operation failed",
+    "pipeline_blocked": "pipeline run is blocked",
+    "pipeline_failed": "pipeline run failed",
     "internal_error": "unexpected internal error",
 }
 _BLOCKED_CODES = {
@@ -289,6 +295,110 @@ def _read_json_object(path_arg: str) -> dict[str, Any]:
     return value
 
 
+def _read_text_input(path_arg: str) -> str:
+    """Read one explicit UTF-8 text input (file or stdin) within the size limit."""
+    if path_arg == "-":
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        try:
+            raw = stream.read(MAX_INPUT_TEXT_BYTES + 1)
+        except Exception:
+            raise _CliError("invalid_input", "input is not readable") from None
+        if isinstance(raw, str):
+            try:
+                raw = raw.encode("utf-8")
+            except UnicodeError:
+                raise _CliError("invalid_input", "input is not valid UTF-8") from None
+    else:
+        path = Path(path_arg)
+        try:
+            if not path.is_file():
+                raise _CliError("invalid_input", "input file is not readable")
+            if path.stat().st_size > MAX_INPUT_TEXT_BYTES:
+                raise _CliError("input_too_large", "input file exceeds size limit")
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_INPUT_TEXT_BYTES + 1)
+        except _CliError:
+            raise
+        except OSError:
+            raise _CliError("invalid_input", "input file is not readable") from None
+    if len(raw) > MAX_INPUT_TEXT_BYTES:
+        raise _CliError("input_too_large", "input exceeds size limit")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _CliError("invalid_input", "input is not valid UTF-8") from None
+
+
+_RAW_TEXT_KEYS = frozenset(
+    {"raw_text", "full_text", "source_text", "paragraph_text", "original_text"}
+)
+
+
+def _strip_raw_text(value: Any) -> Any:
+    """Drop raw source-text fields from reports before they reach stdout."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_raw_text(item)
+            for key, item in value.items()
+            if not (isinstance(key, str) and key.lower() in _RAW_TEXT_KEYS)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_raw_text(item) for item in value]
+    return value
+
+
+def _safe_result_dict(out: Any) -> dict[str, Any]:
+    if not isinstance(out, dict):
+        raise _CliError(
+            "internal_error", _SAFE_MESSAGES["internal_error"], exit_code=1
+        )
+    return _strip_raw_text(out)
+
+
+_INGEST_DROP_KEYS = frozenset(
+    {
+        "text",
+        "raw_text",
+        "full_text",
+        "source_text",
+        "paragraph_text",
+        "original_text",
+        "paragraphs",
+        "content",
+        "raw_content",
+        "body",
+    }
+)
+
+
+def _ingest_summary(out: Any) -> dict[str, Any]:
+    """Return a metadata-only summary of an ingest result (no raw source text)."""
+    if not isinstance(out, dict):
+        raise _CliError(
+            "internal_error", _SAFE_MESSAGES["internal_error"], exit_code=1
+        )
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: clean(item)
+                for key, item in value.items()
+                if not (isinstance(key, str) and key.lower() in _INGEST_DROP_KEYS)
+            }
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        return value
+
+    return clean(out)
+
+
+def _optional_method(repository: Any, name: str, unavailable: str) -> Any:
+    method = getattr(repository, name, None)
+    if not callable(method):
+        raise _CliError("unsupported", unavailable)
+    return method
+
+
 def _row_dict(cursor: sqlite3.Cursor, row: Any) -> dict[str, Any]:
     if isinstance(row, sqlite3.Row):
         return dict(row)
@@ -428,6 +538,44 @@ def _h_list(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         else:
             out = _list_sources(repository)
     return _ok(out)
+
+
+def _h_source_ingest(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    # Read and validate the explicit input before touching the database so
+    # invalid input never creates a database or leaves partial state.
+    text = _read_text_input(args.text_file)
+    with _repo(args.db) as repository:
+        ingest_text = _optional_method(
+            repository, "ingest_text", "source ingestion is not supported"
+        )
+        out = ingest_text(
+            args.source_id,
+            args.version_id,
+            text,
+            raw_retention=args.raw_retention,
+            source_ref=args.source_ref,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    return _ok(_ingest_summary(out))
+
+
+def _h_source_anchors(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        list_anchors = _optional_method(
+            repository, "list_anchors", "source anchors are not available"
+        )
+        out = list_anchors(args.source_id, args.version_id, actor=DEFAULT_ACTOR)
+    return _ok(out)
+
+
+def _h_source_paragraphs(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        get_paragraphs = _optional_method(
+            repository, "get_paragraphs", "source paragraphs are not available"
+        )
+        out = get_paragraphs(args.source_id, args.version_id, actor=DEFAULT_ACTOR)
+    return _ok(_strip_raw_text(out))
 
 
 def _h_candidate_create(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -587,6 +735,108 @@ def _h_index_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     return _ok(out)
 
 
+def _build_fixture_provider(module: Any, class_name: str, payload: dict[str, Any]) -> Any:
+    provider_cls = getattr(module, class_name, None)
+    if not callable(provider_cls):
+        raise _CliError("unsupported", "pipeline provider is not available")
+    try:
+        try:
+            return provider_cls(payload)
+        except TypeError:
+            pass
+        # Support providers that declare a keyword-only fixture argument.
+        try:
+            return provider_cls(fixture=payload)
+        except TypeError:
+            return provider_cls(payload=payload)
+    except ValueError:
+        # Fixture shape errors (for example missing "candidates"/"cards") are
+        # user input problems, not internal failures.
+        raise _CliError("invalid_input", "pipeline fixture is not valid") from None
+
+
+def _h_pipeline_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.key:
+        raise _CliError("invalid_args", "idempotency key is required")
+    if args.extract_file == "-" and args.distill_file == "-":
+        raise _CliError("invalid_input", "only one input may be read from stdin")
+    # Validate both fixture inputs before opening the database: invalid input
+    # must never create a database or write partial state.
+    extract_fixture = _read_json_object(args.extract_file)
+    distill_fixture = _read_json_object(args.distill_file)
+    module = _load_optional("pipeline")
+    run_pipeline = getattr(module, "run_pipeline", None)
+    if not callable(run_pipeline):
+        raise _CliError("unsupported", "pipeline execution is not supported")
+    extract_provider = _build_fixture_provider(
+        module, "OfflineFixtureExtractProvider", extract_fixture
+    )
+    distill_provider = _build_fixture_provider(
+        module, "OfflineFixtureDistillProvider", distill_fixture
+    )
+    # Dry runs are read-only: never initialize or create a database.
+    with _repo(args.db, initialize=not dry_run) as repository:
+        out = run_pipeline(
+            repository,
+            args.source_id,
+            args.version_id,
+            extract_provider,
+            distill_provider,
+            run_id=args.run_id,
+            dry_run=dry_run,
+            actor=DEFAULT_ACTOR,
+            idempotency_key=args.key,
+        )
+    report = _safe_result_dict(out)
+    status = report.get("status")
+    if status == "blocked":
+        return (
+            {
+                "status": "blocked",
+                "ok": False,
+                "error_code": "pipeline_blocked",
+                "message": _SAFE_MESSAGES["pipeline_blocked"],
+                "result": report,
+            },
+            2,
+        )
+    if status in ("failed", "error") or report.get("ok") is False:
+        return (
+            {
+                "status": "error",
+                "ok": False,
+                "error_code": "pipeline_failed",
+                "message": _SAFE_MESSAGES["pipeline_failed"],
+                "result": report,
+            },
+            2,
+        )
+    return _ok(report)
+
+
+def _h_pipeline_show(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        get_pipeline_run = _optional_method(
+            repository, "get_pipeline_run", "pipeline runs are not available"
+        )
+        out = get_pipeline_run(args.run_id)
+    if out is None:
+        raise _CliError("not_found", "resource not found")
+    return _ok(_strip_raw_text(out))
+
+
+def _h_pipeline_list(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        list_pipeline_runs = _optional_method(
+            repository, "list_pipeline_runs", "pipeline runs are not available"
+        )
+        out = list_pipeline_runs(
+            source_id=args.source_id, version_id=args.version_id
+        )
+    return _ok(_strip_raw_text(out))
+
+
 def _h_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     with _repo(args.db, initialize=False) as repository:
         out = repository.status()
@@ -703,6 +953,12 @@ _HANDLERS = {
     "card.restore": _h_card_restore,
     "approve": _h_approve,
     "revoke-approval": _h_revoke_approval,
+    "ingest": _h_source_ingest,
+    "anchors": _h_source_anchors,
+    "paragraphs": _h_source_paragraphs,
+    "pipeline.run": _h_pipeline_run,
+    "pipeline.show": _h_pipeline_show,
+    "pipeline.list": _h_pipeline_list,
     "search": _h_search,
     "rebuild-index": _h_rebuild_index,
     "index-status": _h_index_status,
@@ -722,6 +978,8 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         command = "candidate." + args.candidate_cmd
     elif command == "card":
         command = "card." + args.card_cmd
+    elif command == "pipeline":
+        command = "pipeline." + args.pipeline_cmd
     handler = _HANDLERS.get(command)
     if handler is None:
         raise _CliError("invalid_args", "invalid command arguments")
@@ -762,6 +1020,29 @@ def _add_source_ops(subparsers: argparse._SubParsersAction) -> None:
 
     parser = subparsers.add_parser("list", help="list sources, or versions if SOURCE_ID given")
     parser.add_argument("source_id", nargs="?")
+
+    parser = subparsers.add_parser(
+        "ingest", help="ingest an explicit UTF-8 text file as a source version"
+    )
+    parser.add_argument("source_id")
+    parser.add_argument("version_id")
+    parser.add_argument("--text-file", required=True, metavar="PATH|-")
+    parser.add_argument(
+        "--raw-retention",
+        dest="raw_retention",
+        choices=("allowed", "denied"),
+        default="allowed",
+    )
+    parser.add_argument("--source-ref", dest="source_ref", default=DEFAULT_SOURCE_REF)
+    parser.add_argument("--key", required=True, metavar="KEY")
+
+    for name, help_text in (
+        ("anchors", "list anchors of one source version"),
+        ("paragraphs", "show stored paragraphs of one source version"),
+    ):
+        parser = subparsers.add_parser(name, help=help_text)
+        parser.add_argument("source_id")
+        parser.add_argument("version_id")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -831,6 +1112,31 @@ def _build_parser() -> argparse.ArgumentParser:
         p = card_sub.add_parser(name, help=help_text)
         p.add_argument("card_id")
         p.add_argument("--key", required=True, metavar="KEY")
+
+    # Automatic extract/distill pipeline commands (offline fixtures only).
+    pipeline = sub.add_parser(
+        "pipeline", help="offline-fixture extract/distill pipeline commands"
+    )
+    pipeline_sub = pipeline.add_subparsers(
+        dest="pipeline_cmd", required=True, metavar="ACTION"
+    )
+    p = pipeline_sub.add_parser(
+        "run", help="run extract and distill over one source version (never auto-approves)"
+    )
+    p.add_argument("--source-id", "--source", dest="source_id", required=True)
+    p.add_argument("--version-id", dest="version_id", required=True)
+    p.add_argument("--extract-file", required=True, metavar="PATH|-")
+    p.add_argument("--distill-file", required=True, metavar="PATH|-")
+    p.add_argument("--run-id", dest="run_id", default=None)
+    p.add_argument("--dry-run", action="store_true", help="preview without writing")
+    p.add_argument(
+        "--key", default=None, metavar="KEY", help="idempotency key (required unless --dry-run)"
+    )
+    p = pipeline_sub.add_parser("show", help="show one pipeline run report")
+    p.add_argument("run_id")
+    p = pipeline_sub.add_parser("list", help="list pipeline run reports")
+    p.add_argument("--source-id", "--source", dest="source_id", default=None)
+    p.add_argument("--version-id", dest="version_id", default=None)
 
     # Approval commands.
     p = sub.add_parser("approve", help="approve an exact card revision")
