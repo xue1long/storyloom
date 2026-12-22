@@ -18,9 +18,9 @@
   - **schema v4 与触发器校验**：`source_ingest_meta` 不可变 marker + `anchors_manifest_sha256` + `no_update`/`no_delete`/`no_replace` 触发器；Repository 初始化与运行期校验必需触发器（缺失/弱化 fail-closed）；`doctor` 以规范化定义诊断触发器且只读不修复。
 - **P1–P2 全离线采集适配器已恢复（本仓库本地新增，非源候选导入）**：
   - `storyloom/collection/` 移植旧 `nml.py` 的 Firecrawl FX1（local-only `/v2/scrape`）、Tavily discover/extract、`direct_origin_fetch`、`manual_import` 适配层；不恢复旧文件库权威，采集结果统一经 `SourceRepository.ingest_text` 进入 SQLite 权威库。
-  - schema v5 新增 `collection_proposals`、`collection_approvals`、`collection_runs`、`provider_usage`；v4 库在 `initialize=True` 时单事务升级到 v5（失败回滚、数据保留），只读打开 v4 报 `SchemaMismatch`。
+  - schema v6 包含 `collection_proposals`、`collection_approvals`、`collection_runs`、`provider_usage`、`collection_watermarks` 与 `collection_sync_locks`；支持 v4/v5 库单事务升级到 v6（失败回滚、数据保留）。
   - 默认配置 `config/collection.example.json` 全部禁用；只有显式 `collection` 命令并配置本地 `config/collection.local.json`（gitignore）后才可能发起网络请求；测试全部注入 transport、不访问真实网络。真实联网采集（P3）仍 `NOT_RUN`，需另行授权。
-  - R3 传输层加固覆盖超时、响应校验与重定向安全，默认仍禁用；没有真实网络调用。
+  - R3 传输层加固覆盖超时、响应校验与重定向安全；direct_origin 会校验 DNS 返回的全部地址、将 HTTPS 连接 pin 到选定 IP，并按原主机名执行 TLS SNI/证书验证。默认仍禁用；真实网络、证书链与 DNS 实机行为未验证。
 - **R4 增量同步离线实现**：schema v6 增加 `collection_watermarks` 与 `collection_sync_locks`，支持 v4/v5→v6 升级、水位、同步服务与 `collection sync` CLI；没有真实发现或调度运行。
 - **R5 离线接口**：新增 formal query、MCP server 与 model provider 适配器；没有真实模型/内容/审核/消费，也未接入宿主 MCP。
 - 阶段1范围和证据见 `docs/r3-r5-phase1-offline.md`；P3、R4 真实启用、R5 真实消费仍待单独授权。
@@ -119,7 +119,7 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup
 
 本候选按**本地单用户、可信宿主**设计。宿主需通过目录 ACL/运行方式确保模型或普通消费者不能改写权威数据库、备份或可执行文件。明确不保证：同 OS 权限主体整体替换/回滚数据库或备份；UNC/网络共享、Windows junction/reparse point 等特殊路径及 TOCTOU；硬件/断电故障；分布式多机并发；真实模型或 Firecrawl 外部行为与内容质量。
 
-采集适配层（P1–P2）仅提供离线可测试的适配器与本地配置门禁：Firecrawl 仅允许 loopback local-only 端点、拒绝 Cloud/非 local 响应与重定向/截断/导航内容；direct_origin 仅允许显式 allowlist HTTPS 域名；Tavily 默认禁用、仅显式启用并读取 `TAVILY_API_KEY`。Firecrawl Local 的 DNS guard、真实联网 P3、AGPL-3.0 与来源许可条款仍为 `NOT_RUN`/OPEN；真实模型/真实内容/人工审核/生产数据/R3–R5 及完整 TX 矩阵仍为 `NOT_RUN`，不得据此宣称生产可用。
+采集适配层（P1–P2）仅提供离线可测试的适配器与本地配置门禁：Firecrawl 仅允许 loopback local-only 端点、拒绝 Cloud/非 local 响应与重定向/截断/导航内容；direct_origin 仅允许显式 allowlist HTTPS 域名；Tavily 默认禁用、仅显式启用并读取 `TAVILY_API_KEY`。direct_origin 的 DNS 全地址校验与选定 IP pinning、原主机名 TLS SNI/证书验证由离线 mock 覆盖；真实 DNS/网络/证书链未验证。Firecrawl Local 的 DNS guard、真实联网 P3、AGPL-3.0 与来源许可条款仍为 `NOT_RUN`/OPEN；真实模型/真实内容/人工审核/生产数据及完整 TX 矩阵仍为 `NOT_RUN`，不得据此宣称生产可用。
 
 ## 测试
 
@@ -127,7 +127,7 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup
 python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 ```
 
-阶段1集成全量实测（2026-12-22）：**Ran 285 tests in 39.212s — OK**（退出码 0）。覆盖基础仓库、采集传输与增量同步、formal query、MCP、model provider 等测试；细节见 `docs/r3-r5-phase1-offline.md`。此前 P1–P2 离线恢复记录为 220 tests OK。
+阶段1集成全量实测（2026-12-22）：**Ran 288 tests in 42.184s — OK**（退出码 0）。覆盖基础仓库、采集传输与增量同步、formal query、MCP、model provider 等测试；细节见 `docs/r3-r5-phase1-offline.md`。此前 P1–P2 离线恢复记录为 220 tests OK。
 
 ## 目录
 
