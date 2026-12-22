@@ -13,6 +13,7 @@ from storyloom.model_provider import (
 )
 from storyloom import nml_cli
 from storyloom.pipeline import ModelStageProvider, run_pipeline
+from storyloom.pipeline import template_text
 from storyloom.sqlite_source import SourceRepository
 
 
@@ -142,6 +143,35 @@ class WiringTests(unittest.TestCase):
         self.assertTrue(sessions[0])
         self.assertEqual(len(set(sessions)), 1)
         self.assertTrue(all(r.get_header("User-agent") == "Storyloom/0.1 (local research client)" for r in opener.requests))
+
+    def test_system_prompt_contains_pipeline_stage_template(self):
+        class Response:
+            status = 200
+            def __init__(self, text): self.text = text
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, n): return self.text.encode()[:n]
+        class Opener:
+            def __init__(self): self.requests = []
+            def open(self, request, timeout):
+                self.requests.append(request)
+                output = {"candidates": [], "warnings": []} if len(self.requests) == 1 else {"cards": []}
+                return Response(json.dumps({"choices":[{"message":{"content":json.dumps(output)}}]}))
+        cfg, permission = load_provider_config_file_from_dict(config_dict())
+        opener = Opener()
+        provider = ModelProvider(cfg, OpenAIChatCompletionsTransport(opener=opener))
+        provider.call("extract", {"synthetic": "extract"}, permission)
+        provider.call("distill", {"synthetic": "distill"}, permission)
+        extract_system = json.loads(opener.requests[0].data)["messages"][0]["content"]
+        distill_system = json.loads(opener.requests[1].data)["messages"][0]["content"]
+        self.assertIn(template_text("extract"), extract_system)
+        self.assertIn(template_text("distill"), distill_system)
+        self.assertIn("candidates array", extract_system)
+        self.assertIn("cards array", distill_system)
+        for system in (extract_system, distill_system):
+            self.assertIn("strict JSON object", system)
+            self.assertIn("Do not include approval or approved fields", system)
+            self.assertIn("external operation", system)
 
     def test_default_opener_ignores_environment_proxy(self):
         class Response:

@@ -136,6 +136,13 @@ def _template_bytes(stage: str) -> bytes:
         return _FALLBACK_TEMPLATES[stage].encode("utf-8")
 
 
+def template_text(stage: str) -> str:
+    """Return the exact stage prompt text used by the pipeline and its hash."""
+    if stage not in _FALLBACK_TEMPLATES:
+        raise InvalidInput()
+    return _template_bytes(stage).decode("utf-8")
+
+
 def template_sha256(stage: str) -> str:
     """SHA-256 of the actual prompt template file (or built-in fallback)."""
     if stage not in _FALLBACK_TEMPLATES:

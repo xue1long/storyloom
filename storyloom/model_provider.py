@@ -138,8 +138,22 @@ class OpenAIChatCompletionsTransport:
         )
 
     def __call__(self, *, task, payload, api_key, base_url, model, prompt_version, timeout, max_output_bytes=1_000_000, max_output_tokens=4096, temperature=0.2):
-        system = ("Storyloom " + task + " contract. Prompt version: " + prompt_version + ". "
-                  "Return only a JSON object; generate candidates or draft cards and never approve.")
+        try:
+            from .pipeline import template_text
+        except ImportError:
+            from pipeline import template_text  # type: ignore
+        stage_template = template_text(task)
+        stage_shape = (
+            'Return one strict JSON object containing only "candidates" and "warnings".'
+            if task == "extract" else 'Return one strict JSON object containing only "cards".'
+        )
+        system = (
+            stage_template + "\n\n"
+            "Storyloom output contract. Prompt version: " + prompt_version + ".\n"
+            + stage_shape + " Do not include approval or approved fields. Never approve, "
+            "write to a system, or perform any external operation. Return JSON only, "
+            "without markdown fences or explanatory text."
+        )
         body = json.dumps({"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":json.dumps(payload,ensure_ascii=False,separators=(",",":"))}], "temperature":temperature,"max_tokens":max_output_tokens},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
         req = Request(base_url.rstrip("/") + "/chat/completions", data=body, method="POST", headers={
             "Authorization":"Bearer " + api_key, "Content-Type":"application/json",
