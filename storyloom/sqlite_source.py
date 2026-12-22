@@ -3864,6 +3864,16 @@ class SourceRepository:
                                  success_at_ms: int | None = None, content_sha256: str | None = None,
                                  version_id: str | None = None, failure_reason: str | None = None) -> None:
         pid = self._proposal_id(proposal_id)
+        clean_source = self._id(source_id)
+        clean_url = _validate_collection_url(url)
+        if not _is_int(approval_revision) or approval_revision < 1:
+            raise InvalidInput()
+        if not _is_int(checked_at_ms) or (success_at_ms is not None and not _is_int(success_at_ms)):
+            raise InvalidInput()
+        if version_id is not None:
+            version_id = self._id(version_id)
+        if failure_reason is not None:
+            failure_reason = _clean_safe_text(failure_reason, max_len=_COLLECTION_MAX_REASON)
         if status not in ("success", "unchanged", "failed", "reapproval_required"):
             raise InvalidInput()
         if content_sha256 is not None and not _SHA.fullmatch(content_sha256):
@@ -3871,7 +3881,7 @@ class SourceRepository:
         def op():
             prior = self.db.execute("SELECT last_success_at_ms,last_content_sha256,last_version_id FROM collection_watermarks WHERE proposal_id=?", (pid,)).fetchone()
             self.db.execute("INSERT INTO collection_watermarks VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(proposal_id) DO UPDATE SET source_id=excluded.source_id,url=excluded.url,approval_revision=excluded.approval_revision,last_checked_at_ms=excluded.last_checked_at_ms,last_success_at_ms=COALESCE(excluded.last_success_at_ms,collection_watermarks.last_success_at_ms),last_content_sha256=COALESCE(excluded.last_content_sha256,collection_watermarks.last_content_sha256),last_version_id=COALESCE(excluded.last_version_id,collection_watermarks.last_version_id),last_status=excluded.last_status,last_failure_reason=excluded.last_failure_reason,updated_at_ms=excluded.updated_at_ms",
-                (pid, source_id, url, approval_revision, checked_at_ms, success_at_ms if success_at_ms is not None else (prior[0] if prior else None), content_sha256 if content_sha256 is not None else (prior[1] if prior else None), version_id if version_id is not None else (prior[2] if prior else None), status, failure_reason, checked_at_ms))
+                (pid, clean_source, clean_url, approval_revision, checked_at_ms, success_at_ms if success_at_ms is not None else (prior[0] if prior else None), content_sha256 if content_sha256 is not None else (prior[1] if prior else None), version_id if version_id is not None else (prior[2] if prior else None), status, failure_reason, checked_at_ms))
         self._write("collection.watermark", {"proposal_id": pid, "status": status}, "wm-" + uuid.uuid4().hex, "local", op, subject_type="collection_proposal", subject_id=pid)
 
     def collection_sync_lock(self, owner: str, *, ttl_ms: int = 300000) -> bool:

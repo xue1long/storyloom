@@ -673,7 +673,7 @@ def _collect_fetch(repo: Any, path: str, approval: dict[str, Any], *, config: An
 def _record_collect_failure(repo: Any, run_id: str, proposal_id: str, path: str,
                             provider: str, execution_mode: str, reason: str,
                             warnings: list[str], *, actor: str,
-                            idempotency_key: str) -> None:
+                            idempotency_key: str, approval: dict[str, Any] | None = None) -> None:
     reason = _safe_reason(reason)
     report = {
         "command": "collect",
@@ -695,6 +695,8 @@ def _record_collect_failure(repo: Any, run_id: str, proposal_id: str, path: str,
                 run_id, report, actor=actor,
                 idempotency_key=_subkey(idempotency_key, "run"),
             )
+            if approval:
+                repo.set_collection_watermark(proposal_id, source_id=approval["source_id"], url=approval["url"], approval_revision=approval["approval_revision"], status="failed", checked_at_ms=int(time.time()*1000), failure_reason=reason)
     except Exception:
         # Failure recording is best effort and must never mask the safe error.
         pass
@@ -755,12 +757,8 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
         reason = _safe_reason(exc.reason)
         _record_collect_failure(
             repo, effective_run_id, approval["proposal_id"], path, provider,
-            execution_mode, reason, [], actor=actor, idempotency_key=key,
+            execution_mode, reason, [], actor=actor, idempotency_key=key, approval=approval,
         )
-        try:
-            repo.set_collection_watermark(approval["proposal_id"], source_id=approval["source_id"], url=approval["url"], approval_revision=approval["approval_revision"], status="failed", checked_at_ms=int(time.time()*1000), failure_reason=reason)
-        except Exception:
-            pass
         raise CollectionError(reason) from None
     except NMLError:
         raise
@@ -768,7 +766,7 @@ def collect(repo: Any, proposal_id: str, *, config: Any = None, input_path: Any 
         reason = "collection_failed"
         _record_collect_failure(
             repo, effective_run_id, approval["proposal_id"], path, provider,
-            execution_mode, reason, [], actor=actor, idempotency_key=key,
+            execution_mode, reason, [], actor=actor, idempotency_key=key, approval=approval,
         )
         raise CollectionError(reason) from None
 
@@ -882,6 +880,8 @@ def sync(repo: Any, *, due_after_seconds: int = 3600, max_items: int = 10,
         raise CollectionError("invalid_due_after")
     if isinstance(max_items, bool) or not isinstance(max_items, int):
         raise CollectionError("invalid_max_items")
+    if isinstance(budget_seconds, bool) or not isinstance(budget_seconds, (int, float)) or not math.isfinite(budget_seconds) or budget_seconds <= 0 or budget_seconds > 3600:
+        raise CollectionError("invalid_budget")
     limit = max(1, min(50, max_items))
     now = int(time.time() * 1000)
     threshold = now - due_after_seconds * 1000
