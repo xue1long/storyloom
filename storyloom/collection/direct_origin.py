@@ -7,7 +7,9 @@ itself and never follows redirects.
 from __future__ import annotations
 
 import ipaddress
+import http.client
 import re
+import ssl
 import socket
 import urllib.error
 import urllib.parse
@@ -218,11 +220,25 @@ def _response_header_values(headers: Any) -> tuple[str, str | None]:
     return content_type, header_charset
 
 
-def _default_transport(url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[int, str, Any, bytes]:
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, pinned_ip: str, timeout: float):
+        super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
+        self.pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self.pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _default_transport(url: str, headers: dict[str, str], timeout: float, max_bytes: int, *, connection_factory: Any = None) -> tuple[int, str, Any, bytes]:
     host = urllib.parse.urlsplit(url).hostname
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        addresses = {item[4][0] for item in infos}
+        addresses = list(dict.fromkeys(item[4][0] for item in infos))
         if not addresses:
             raise DirectOriginError("dns_error")
         for address in addresses:
@@ -236,31 +252,30 @@ def _default_transport(url: str, headers: dict[str, str], timeout: float, max_by
         raise
     except Exception:
         raise DirectOriginError("dns_error") from None
-    req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    pinned_ip = addresses[0]
+    parsed = urllib.parse.urlsplit(url)
+    path = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    factory = connection_factory or _PinnedHTTPSConnection
+    connection = None
     try:
-        with opener.open(req, timeout=timeout) as response:
-            status = getattr(response, "status", 200)
-            final_url = response.geturl()
-            response_headers = response.headers
-            raw = response.read(max_bytes + 1)
-            return status, final_url, response_headers, raw
-    except urllib.error.HTTPError as error:
-        try:
-            code = int(error.code)
-        finally:
-            error.close()
-        return code, url, {}, b""
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, (socket.timeout, TimeoutError)):
-            raise DirectOriginError("timeout") from None
-        raise DirectOriginError("network_error") from None
+        connection = factory(host, pinned_ip, timeout)
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        return response.status, url, response.headers, response.read(max_bytes + 1)
     except (socket.timeout, TimeoutError):
         raise DirectOriginError("timeout") from None
-    except OSError:
+    except OSError as error:
+        if isinstance(error, (socket.timeout, TimeoutError)):
+            raise DirectOriginError("timeout") from None
         raise DirectOriginError("network_error") from None
     except Exception:
         raise DirectOriginError("network_error") from None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 
 def direct_origin_fetch(
