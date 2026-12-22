@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "direct_fetch_allowed_domains": [],
+  "tavily": {
+    "provider": "tavily",
+    "enabled": false,
+    "max_results": 5,
+    "monthly_free_credit_ceiling": 1000,
+    "timeout_seconds": 15,
+    "max_retries": 1
+  },
+  "firecrawl": {
+    "provider": "firecrawl",
+    "enabled": false,
+    "base_url": "http://127.0.0.1:3002",
+    "mode": "local_only",
+    "allow_cloud": false,
+    "cloud_fallback": false,
+    "timeout_seconds": 30,
+    "max_attempts": 2,
+    "retry_backoff_seconds": 0.2,
+    "max_body_bytes": 2000000,
+    "allowed_hosts": [],
+    "allowed_path_prefixes": [],
+    "allow_subdomains": false,
+    "upstream_version": "unknown",
+    "pinned_upstream_version": "firecrawl-local 0.1.1 (firecrawl tag v2.11.984, commit 9d4422dcd4fd8894a565bffa9d9dfecc3dff73c0)"
+  }
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -16,10 +17,38 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+_UPGRADABLE_SCHEMA_VERSION = 4
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# P1-P2 offline collection adapters: proposals, explicit rights approvals,
+# collection run records and provider credit accounting.
+_COLLECTION_PATHS = (
+    "direct_origin_fetch",
+    "tavily_extract",
+    "manual_import",
+    "firecrawl_scrape",
+)
+_COLLECTION_GRANT_VALUES = ("allowed", "denied", "unknown")
+_COLLECTION_PROPOSAL_STATUSES = ("pending", "approved", "rejected")
+_COLLECTION_APPROVAL_STATES = ("approved", "reapproval_required", "revoked")
+_COLLECTION_RUN_COMMANDS = ("discover", "approve-source", "collect")
+_COLLECTION_RUN_STATUS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,47}$")
+_PROPOSAL_ID_RE = re.compile(r"^PROP-[A-Za-z0-9][A-Za-z0-9._:-]{0,122}$")
+_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_PERIOD_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+_COLLECTION_MAX_URL = 2048
+_COLLECTION_MAX_TITLE = 512
+_COLLECTION_MAX_SNIPPET = 4096
+_COLLECTION_MAX_DOMAIN = 253
+_COLLECTION_MAX_RIGHTS_BASIS = 512
+_COLLECTION_MAX_REVIEWER = 256
+_COLLECTION_MAX_REASON = 256
+_SQLITE_MAX_INT = 9_223_372_036_854_775_807
+_SQLITE_MIN_INT = -9_223_372_036_854_775_808
 
 # V1.2 R1/R2 source text ingestion, paragraph anchors and pipeline run records.
 _RAW_RETENTIONS = ("allowed", "denied")
@@ -102,6 +131,60 @@ class InvariantViolation(NMLError): code = "invariant_violation"
 class SchemaMismatch(NMLError): code = "schema_mismatch"
 class StorageFailure(NMLError): code = "storage_failure"
 
+
+_V5_TABLE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS collection_proposals(
+  proposal_id TEXT PRIMARY KEY CHECK(substr(proposal_id,1,5)='PROP-' AND length(proposal_id)<=128),
+  url TEXT NOT NULL UNIQUE CHECK(length(url) BETWEEN 1 AND 2048),
+  title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 512),
+  snippet TEXT NOT NULL CHECK(length(snippet)<=4096),
+  domain TEXT NOT NULL CHECK(length(domain) BETWEEN 1 AND 253),
+  score REAL CHECK(score IS NULL OR abs(score)<=1.7976931348623157e308),
+  provider TEXT NOT NULL CHECK(length(provider) BETWEEN 1 AND 64),
+  status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);""",
+    """CREATE TABLE IF NOT EXISTS collection_approvals(
+  proposal_id TEXT PRIMARY KEY REFERENCES collection_proposals(proposal_id),
+  source_id TEXT NOT NULL REFERENCES sources(source_id),
+  approval_revision INTEGER NOT NULL CHECK(approval_revision>0),
+  collection_path TEXT NOT NULL CHECK(collection_path IN ('direct_origin_fetch','tavily_extract','manual_import','firecrawl_scrape')),
+  access TEXT NOT NULL CHECK(access IN ('allowed','denied','unknown')),
+  processing TEXT NOT NULL CHECK(processing IN ('allowed','denied','unknown')),
+  raw_retention TEXT NOT NULL CHECK(raw_retention IN ('allowed','denied','unknown')),
+  rights_basis TEXT NOT NULL CHECK(length(rights_basis) BETWEEN 1 AND 512),
+  reviewer TEXT NOT NULL CHECK(length(reviewer) BETWEEN 1 AND 256),
+  state TEXT NOT NULL CHECK(state IN ('approved','reapproval_required','revoked')),
+  failure_reason TEXT CHECK(failure_reason IS NULL OR length(failure_reason) BETWEEN 1 AND 256),
+  approved_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  CHECK(state!='reapproval_required' OR failure_reason IS NOT NULL)
+);""",
+    """CREATE TABLE IF NOT EXISTS collection_runs(
+  run_id TEXT PRIMARY KEY CHECK(length(run_id) BETWEEN 1 AND 128),
+  command TEXT NOT NULL CHECK(command IN ('discover','approve-source','collect')),
+  proposal_id TEXT CHECK(proposal_id IS NULL OR length(proposal_id) BETWEEN 1 AND 128),
+  collection_path TEXT CHECK(collection_path IS NULL OR collection_path IN ('direct_origin_fetch','tavily_extract','manual_import','firecrawl_scrape')),
+  provider TEXT CHECK(provider IS NULL OR length(provider) BETWEEN 1 AND 64),
+  execution_mode TEXT CHECK(execution_mode IS NULL OR length(execution_mode) BETWEEN 1 AND 128),
+  upstream_version TEXT CHECK(upstream_version IS NULL OR length(upstream_version) BETWEEN 1 AND 256),
+  status TEXT NOT NULL CHECK(length(status) BETWEEN 1 AND 64),
+  target_status INTEGER,
+  failure_reason TEXT CHECK(failure_reason IS NULL OR length(failure_reason) BETWEEN 1 AND 256),
+  warnings_json TEXT NOT NULL,
+  report_json TEXT NOT NULL,
+  report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=71 AND substr(report_sha256,1,7)='sha256:'),
+  created_at_ms INTEGER NOT NULL
+);""",
+    """CREATE TABLE IF NOT EXISTS provider_usage(
+  provider TEXT NOT NULL CHECK(length(provider) BETWEEN 1 AND 64),
+  period TEXT NOT NULL CHECK(length(period)=7 AND substr(period,5,1)='-'),
+  credits INTEGER NOT NULL CHECK(credits>=0),
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(provider, period)
+);""",
+)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -280,7 +363,7 @@ BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
 CREATE TRIGGER IF NOT EXISTS source_ingest_meta_no_replace BEFORE INSERT ON source_ingest_meta
 WHEN EXISTS(SELECT 1 FROM source_ingest_meta WHERE source_id=NEW.source_id AND version_id=NEW.version_id)
 BEGIN SELECT RAISE(ABORT,'immutable_ingest_meta'); END;
-"""
+""" + "\n".join(_V5_TABLE_STATEMENTS) + "\n"
 
 _INDEX_DDL = """
 CREATE TABLE IF NOT EXISTS index_meta(
@@ -315,8 +398,14 @@ _REQUIRED_TABLE_COLUMNS = {
     "migration_runs": ["migration_id", "source_sha256", "backup_path", "report_json", "created_at_ms"],
     "events": ["event_seq", "event_id", "event_type", "subject_type", "subject_id", "payload_json", "created_at_ms"],
     "command_dedup": ["idempotency_key", "command_type", "request_sha256", "result_json", "committed_at_ms"],
+    "collection_proposals": ["proposal_id", "url", "title", "snippet", "domain", "score", "provider", "status", "created_at_ms", "updated_at_ms"],
+    "collection_approvals": ["proposal_id", "source_id", "approval_revision", "collection_path", "access", "processing", "raw_retention", "rights_basis", "reviewer", "state", "failure_reason", "approved_at_ms", "updated_at_ms"],
+    "collection_runs": ["run_id", "command", "proposal_id", "collection_path", "provider", "execution_mode", "upstream_version", "status", "target_status", "failure_reason", "warnings_json", "report_json", "report_sha256", "created_at_ms"],
+    "provider_usage": ["provider", "period", "credits", "updated_at_ms"],
 }
-_REQUIRED_TRIGGERS = (
+# Schema v4 and v5 share the same protection triggers; v4 databases are
+# validated against this tuple before any upgrade DDL runs.
+_REQUIRED_TRIGGERS_V4 = (
     "events_no_update",
     "events_no_delete",
     "card_revisions_no_update",
@@ -325,6 +414,7 @@ _REQUIRED_TRIGGERS = (
     "source_ingest_meta_no_delete",
     "source_ingest_meta_no_replace",
 )
+_REQUIRED_TRIGGERS = _REQUIRED_TRIGGERS_V4
 _MARKER_TRIGGERS = (
     "source_ingest_meta_no_update",
     "source_ingest_meta_no_delete",
@@ -442,6 +532,107 @@ def _clean_text(value: Any, *, max_len: int) -> str:
     if not text or len(text) > max_len or "\x00" in text:
         raise InvalidInput()
     return text
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def _collection_score(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidInput()
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise InvalidInput() from None
+    if not math.isfinite(number):
+        raise InvalidInput()
+    return number
+
+
+def _clean_safe_text(value: Any, *, max_len: int) -> str:
+    """Clean bounded single-record text that must not carry host paths."""
+    if not isinstance(value, str):
+        raise InvalidInput()
+    text = value.strip()
+    if not text or len(text) > max_len or "\x00" in text:
+        raise InvalidInput()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise InvalidInput()
+    if _contains_host_path(text):
+        raise InvalidInput()
+    return text
+
+
+def _validate_collection_url(value: Any) -> str:
+    if not isinstance(value, str):
+        raise InvalidInput()
+    url = value.strip()
+    if not url or len(url) > _COLLECTION_MAX_URL or "\x00" in url:
+        raise InvalidInput()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise InvalidInput()
+    if "\\" in url:
+        raise InvalidInput()
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        _port = parts.port
+    except ValueError:
+        raise InvalidInput() from None
+    if parts.scheme.lower() != "https":
+        raise InvalidInput()
+    if not parts.netloc or not hostname:
+        raise InvalidInput()
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise InvalidInput()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in hostname):
+        raise InvalidInput()
+    return url
+
+
+def _clean_collection_snippet(value: Any) -> str:
+    if not isinstance(value, str):
+        raise InvalidInput()
+    text = value.strip()
+    if len(text) > _COLLECTION_MAX_SNIPPET or "\x00" in text:
+        raise InvalidInput()
+    return text
+
+
+def _clean_collection_domain(value: Any) -> str:
+    text = _clean_text(value, max_len=_COLLECTION_MAX_DOMAIN)
+    if any(ch.isspace() or ch in "/\\@:" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise InvalidInput()
+    return text
+
+
+def _validate_provider(value: Any) -> str:
+    if not isinstance(value, str):
+        raise InvalidInput()
+    text = value.strip()
+    if not _PROVIDER_RE.fullmatch(text):
+        raise InvalidInput()
+    return text
+
+
+def _validate_period(value: Any) -> str:
+    if not isinstance(value, str) or not _PERIOD_RE.fullmatch(value):
+        raise InvalidInput()
+    return value
+
+
+def _validate_run_status(value: Any) -> str:
+    if not isinstance(value, str) or not _COLLECTION_RUN_STATUS_RE.fullmatch(value):
+        raise InvalidInput()
+    return value
 
 
 def _split_paragraphs(normalized: str) -> list[str]:
@@ -620,14 +811,26 @@ class SourceRepository:
                 row = self.db.execute(
                     "SELECT schema_version FROM schema_meta WHERE singleton=1"
                 ).fetchone()
-                if row is None or row[0] != SCHEMA_VERSION:
+                if row is None:
                     raise SchemaMismatch()
-                # Fail closed on missing/weakened protection triggers even
-                # when schema_version matches (they guard immutability).
-                self._validate_required_triggers()
-                if initialize:
+                if row[0] == SCHEMA_VERSION:
+                    # Fail closed on missing/weakened protection triggers even
+                    # when schema_version matches (they guard immutability).
+                    self._validate_required_triggers()
+                    if initialize:
+                        self.db.execute("PRAGMA journal_mode=WAL")
+                        self.db.execute("PRAGMA synchronous=FULL")
+                elif row[0] == _UPGRADABLE_SCHEMA_VERSION and initialize:
+                    # v4 -> v5: validate the v4 protection triggers first,
+                    # then create the collection tables and bump the version
+                    # in one atomic transaction.  Read-only opens of v4 (or
+                    # any unknown version) stay SchemaMismatch.
+                    self._validate_required_triggers(_REQUIRED_TRIGGERS_V4)
+                    self._upgrade_v4_to_v5()
                     self.db.execute("PRAGMA journal_mode=WAL")
                     self.db.execute("PRAGMA synchronous=FULL")
+                else:
+                    raise SchemaMismatch()
             else:
                 if not initialize:
                     raise SchemaMismatch()
@@ -658,11 +861,17 @@ class SourceRepository:
                     raise SchemaMismatch()
                 # Verify our own freshly created trigger definitions too.
                 self._validate_required_triggers()
-        except SchemaMismatch:
-            self.db.close()
+        except NMLError:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
             raise
         except sqlite3.Error:
-            self.db.close()
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
             raise StorageFailure() from None
 
     def __enter__(self) -> "SourceRepository":
@@ -676,6 +885,93 @@ class SourceRepository:
             self.db.close()
         except sqlite3.Error:
             raise StorageFailure() from None
+
+    def _rollback_quietly(self) -> None:
+        try:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    def _validate_collection_schema_unlocked(self) -> None:
+        """Verify the v5 collection tables exist with their exact columns."""
+        try:
+            tables = {
+                row[0] for row in self.db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        except sqlite3.Error:
+            raise SchemaMismatch() from None
+        for table in ("collection_proposals", "collection_approvals",
+                      "collection_runs", "provider_usage"):
+            if table not in tables:
+                raise SchemaMismatch()
+            try:
+                actual_cols = [
+                    r[1] for r in self.db.execute(f"PRAGMA table_info({table})").fetchall()
+                ]
+            except sqlite3.Error:
+                raise SchemaMismatch() from None
+            if actual_cols != _REQUIRED_TABLE_COLUMNS[table]:
+                raise SchemaMismatch()
+
+    def _upgrade_v4_to_v5(self) -> None:
+        """Atomically upgrade an initialized v4 database to schema v5.
+
+        Runs in one BEGIN IMMEDIATE transaction; any failure rolls back all
+        v5 DDL and the version bump so no partially upgraded state is left.
+        """
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            raise StorageFailure() from None
+        try:
+            row = self.db.execute(
+                "SELECT schema_version FROM schema_meta WHERE singleton=1"
+            ).fetchone()
+            if row is None:
+                raise SchemaMismatch()
+            if row[0] == SCHEMA_VERSION:
+                # Another opener upgraded concurrently between the initial
+                # check and taking the write lock; verify and finish.
+                self._validate_collection_schema_unlocked()
+                self._validate_required_triggers()
+                self.db.execute("COMMIT")
+                return
+            if row[0] != _UPGRADABLE_SCHEMA_VERSION:
+                raise SchemaMismatch()
+            # A view/index/trigger squatting on a v5 table name would make the
+            # upgrade DDL fail mid-way; fail closed as a schema mismatch and
+            # let the rollback discard anything already done.
+            conflict = self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type!='table' AND name IN "
+                "('collection_proposals','collection_approvals','collection_runs','provider_usage') "
+                "LIMIT 1"
+            ).fetchone()
+            if conflict is not None:
+                raise SchemaMismatch()
+            for statement in _V5_TABLE_STATEMENTS:
+                self.db.execute(statement)
+            cursor = self.db.execute(
+                "UPDATE schema_meta SET schema_version=? "
+                "WHERE singleton=1 AND schema_version=?",
+                (SCHEMA_VERSION, _UPGRADABLE_SCHEMA_VERSION),
+            )
+            if cursor.rowcount != 1:
+                raise SchemaMismatch()
+            self._validate_collection_schema_unlocked()
+            self._validate_required_triggers()
+            self.db.execute("COMMIT")
+        except SchemaMismatch:
+            self._rollback_quietly()
+            raise
+        except sqlite3.Error:
+            self._rollback_quietly()
+            raise StorageFailure() from None
+        except BaseException:
+            self._rollback_quietly()
+            raise
 
     def _validate_required_triggers(self, names: tuple[str, ...] | None = None) -> None:
         """Verify required triggers exist with their expected definitions.
@@ -3003,6 +3299,708 @@ class SourceRepository:
         except sqlite3.Error:
             raise StorageFailure() from None
 
+    # ------------------------------------------------------- collection API
+    _COLLECTION_PROPOSAL_COLUMNS = (
+        "proposal_id,url,title,snippet,domain,score,provider,status,created_at_ms,updated_at_ms"
+    )
+    _COLLECTION_APPROVAL_COLUMNS = (
+        "a.proposal_id AS proposal_id,a.source_id AS source_id,"
+        "a.approval_revision AS approval_revision,a.collection_path AS collection_path,"
+        "a.access AS access,a.processing AS processing,a.raw_retention AS raw_retention,"
+        "a.rights_basis AS rights_basis,a.reviewer AS reviewer,a.state AS state,"
+        "a.failure_reason AS failure_reason,a.approved_at_ms AS approved_at_ms,"
+        "a.updated_at_ms AS updated_at_ms,p.url AS url,p.title AS title,"
+        "p.status AS proposal_status"
+    )
+    _COLLECTION_RUN_COLUMNS = (
+        "run_id,command,proposal_id,collection_path,provider,execution_mode,"
+        "upstream_version,status,target_status,failure_reason,warnings_json,"
+        "report_json,report_sha256,created_at_ms"
+    )
+
+    def _proposal_id(self, value: Any) -> str:
+        if not isinstance(value, str) or not _PROPOSAL_ID_RE.fullmatch(value):
+            raise InvalidInput()
+        return value
+
+    def _snapshot_read(self, fn):
+        try:
+            with self._snapshot():
+                return fn()
+        except NMLError:
+            raise
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text or "no such column" in text:
+                raise SchemaMismatch() from None
+            raise StorageFailure() from None
+        except sqlite3.Error:
+            raise StorageFailure() from None
+
+    def _collection_proposal_dict(self, row) -> dict[str, Any]:
+        if row is None:
+            raise InvariantViolation()
+        proposal_id = row["proposal_id"]
+        url = row["url"]
+        title = row["title"]
+        snippet = row["snippet"]
+        domain = row["domain"]
+        provider = row["provider"]
+        status = row["status"]
+        if not isinstance(proposal_id, str) or not _PROPOSAL_ID_RE.fullmatch(proposal_id):
+            raise InvariantViolation()
+        if status not in _COLLECTION_PROPOSAL_STATUSES:
+            raise InvariantViolation()
+        score = row["score"]
+        if score is not None and not _is_finite_number(score):
+            raise InvariantViolation()
+        if not _is_int(row["created_at_ms"]) or not _is_int(row["updated_at_ms"]):
+            raise InvariantViolation()
+        try:
+            if not isinstance(url, str) or _validate_collection_url(url) != url:
+                raise InvariantViolation()
+            if not isinstance(title, str) or _clean_text(title, max_len=_COLLECTION_MAX_TITLE) != title:
+                raise InvariantViolation()
+            if not isinstance(snippet, str) or _clean_collection_snippet(snippet) != snippet:
+                raise InvariantViolation()
+            if not isinstance(domain, str) or _clean_collection_domain(domain) != domain:
+                raise InvariantViolation()
+            if not isinstance(provider, str) or _validate_provider(provider) != provider:
+                raise InvariantViolation()
+        except NMLError:
+            raise InvariantViolation() from None
+        return {
+            "proposal_id": proposal_id,
+            "url": url,
+            "title": title,
+            "snippet": snippet,
+            "domain": domain,
+            "score": score,
+            "provider": provider,
+            "status": status,
+            "created_at_ms": row["created_at_ms"],
+            "updated_at_ms": row["updated_at_ms"],
+        }
+
+    def _collection_approval_dict(self, row) -> dict[str, Any]:
+        if row is None:
+            raise InvariantViolation()
+        proposal_id = row["proposal_id"]
+        source_id = row["source_id"]
+        url = row["url"]
+        title = row["title"]
+        proposal_status = row["proposal_status"]
+        state = row["state"]
+        if not isinstance(proposal_id, str) or not _PROPOSAL_ID_RE.fullmatch(proposal_id):
+            raise InvariantViolation()
+        if not isinstance(source_id, str) or not _ID.fullmatch(source_id):
+            raise InvariantViolation()
+        if proposal_status not in _COLLECTION_PROPOSAL_STATUSES:
+            raise InvariantViolation()
+        if state not in _COLLECTION_APPROVAL_STATES:
+            raise InvariantViolation()
+        if row["collection_path"] not in _COLLECTION_PATHS:
+            raise InvariantViolation()
+        for key in ("access", "processing", "raw_retention"):
+            if row[key] not in _COLLECTION_GRANT_VALUES:
+                raise InvariantViolation()
+        if not _is_int(row["approval_revision"]) or row["approval_revision"] < 1:
+            raise InvariantViolation()
+        if not _is_int(row["approved_at_ms"]) or not _is_int(row["updated_at_ms"]):
+            raise InvariantViolation()
+        failure_reason = row["failure_reason"]
+        if state == "reapproval_required":
+            if not isinstance(failure_reason, str) or not failure_reason:
+                raise InvariantViolation()
+        elif failure_reason is not None:
+            raise InvariantViolation()
+        try:
+            if not isinstance(url, str) or _validate_collection_url(url) != url:
+                raise InvariantViolation()
+            if not isinstance(title, str) or _clean_text(title, max_len=_COLLECTION_MAX_TITLE) != title:
+                raise InvariantViolation()
+            if not isinstance(row["rights_basis"], str) or (
+                _clean_safe_text(row["rights_basis"], max_len=_COLLECTION_MAX_RIGHTS_BASIS)
+                != row["rights_basis"]
+            ):
+                raise InvariantViolation()
+            if not isinstance(row["reviewer"], str) or (
+                _clean_safe_text(row["reviewer"], max_len=_COLLECTION_MAX_REVIEWER)
+                != row["reviewer"]
+            ):
+                raise InvariantViolation()
+            if failure_reason is not None and (
+                _clean_safe_text(failure_reason, max_len=_COLLECTION_MAX_REASON)
+                != failure_reason
+            ):
+                raise InvariantViolation()
+        except NMLError:
+            raise InvariantViolation() from None
+        return {
+            "proposal_id": proposal_id,
+            "source_id": source_id,
+            "url": url,
+            "title": title,
+            "approval_revision": row["approval_revision"],
+            "path": row["collection_path"],
+            "collection_path": row["collection_path"],
+            "access": row["access"],
+            "processing": row["processing"],
+            "raw_retention": row["raw_retention"],
+            "rights_basis": row["rights_basis"],
+            "reviewer": row["reviewer"],
+            "state": state,
+            "failure_reason": failure_reason,
+            "approved_at_ms": row["approved_at_ms"],
+            "updated_at_ms": row["updated_at_ms"],
+            "proposal_status": proposal_status,
+        }
+
+    def _collection_run_fields(self, report: Any) -> dict[str, Any]:
+        """Validate and derive the stored columns of one collection run report."""
+        if not isinstance(report, dict):
+            raise InvalidInput()
+        _check_report_tree(report)
+        report_json = _canonical_json(report)
+        if len(report_json) > _MAX_JSON_CHARS:
+            raise InvalidInput()
+        command = report.get("command")
+        if not isinstance(command, str) or command not in _COLLECTION_RUN_COMMANDS:
+            raise InvalidInput()
+        status = _validate_run_status(report.get("status"))
+        proposal_raw = report.get("proposal_id")
+        proposal_id = None if proposal_raw is None else self._proposal_id(proposal_raw)
+        path_raw = report.get("collection_path")
+        if path_raw is None:
+            collection_path = None
+        elif isinstance(path_raw, str) and path_raw in _COLLECTION_PATHS:
+            collection_path = path_raw
+        else:
+            raise InvalidInput()
+        provider_raw = report.get("provider")
+        provider = None if provider_raw is None else _validate_provider(provider_raw)
+        execution_raw = report.get("execution_mode")
+        if execution_raw is None:
+            execution_mode = None
+        else:
+            execution_mode = _clean_safe_text(execution_raw, max_len=128)
+        upstream_raw = report.get("upstream_version")
+        if upstream_raw is None:
+            upstream_version = None
+        else:
+            upstream_version = _clean_safe_text(upstream_raw, max_len=256)
+        target_raw = report.get("target_status")
+        if target_raw is None:
+            target_status = None
+        elif _is_int(target_raw) and _SQLITE_MIN_INT <= target_raw <= _SQLITE_MAX_INT:
+            target_status = target_raw
+        else:
+            raise InvalidInput()
+        failure_raw = report.get("failure_reason")
+        if failure_raw is None:
+            failure_reason = None
+        else:
+            failure_reason = _clean_safe_text(failure_raw, max_len=_COLLECTION_MAX_REASON)
+        warnings_raw = report.get("warnings", [])
+        if not isinstance(warnings_raw, list):
+            raise InvalidInput()
+        warnings = self._normalize_list_field(warnings_raw, max_items=200, max_len=4000)
+        warnings_json = _canonical_json(warnings)
+        if len(warnings_json) > _MAX_JSON_CHARS:
+            raise InvalidInput()
+        return {
+            "command": command,
+            "status": status,
+            "proposal_id": proposal_id,
+            "collection_path": collection_path,
+            "provider": provider,
+            "execution_mode": execution_mode,
+            "upstream_version": upstream_version,
+            "target_status": target_status,
+            "failure_reason": failure_reason,
+            "warnings": warnings,
+            "warnings_json": warnings_json,
+            "report_json": report_json,
+            "report_sha256": _digest(report_json),
+        }
+
+    def _collection_run_dict(self, row) -> dict[str, Any]:
+        if row is None:
+            raise InvariantViolation()
+        run_id = row["run_id"]
+        if not isinstance(run_id, str) or not (1 <= len(run_id) <= 128):
+            raise InvariantViolation()
+        report_json = row["report_json"]
+        warnings_json = row["warnings_json"]
+        report_sha = row["report_sha256"]
+        if not isinstance(report_json, str) or not isinstance(warnings_json, str):
+            raise InvariantViolation()
+        if len(report_json) > _MAX_JSON_CHARS or len(warnings_json) > _MAX_JSON_CHARS:
+            raise InvariantViolation()
+        if not isinstance(report_sha, str) or not _SHA.fullmatch(report_sha):
+            raise InvariantViolation()
+        if _digest(report_json) != report_sha:
+            raise InvariantViolation()
+        try:
+            report = json.loads(report_json)
+            warnings = json.loads(warnings_json)
+            canonical = _canonical_json(report)
+            warnings_canonical = _canonical_json(warnings)
+        except (ValueError, TypeError, NMLError):
+            raise InvariantViolation() from None
+        if not isinstance(report, dict) or canonical != report_json:
+            raise InvariantViolation()
+        if not isinstance(warnings, list) or warnings_canonical != warnings_json:
+            raise InvariantViolation()
+        try:
+            fields = self._collection_run_fields(report)
+        except NMLError:
+            raise InvariantViolation() from None
+        for key in (
+            "command", "status", "proposal_id", "collection_path", "provider",
+            "execution_mode", "upstream_version", "target_status", "failure_reason",
+            "warnings_json", "report_json", "report_sha256",
+        ):
+            if row[key] != fields[key]:
+                raise InvariantViolation()
+        if not _is_int(row["created_at_ms"]):
+            raise InvariantViolation()
+        return {
+            "run_id": run_id,
+            "command": fields["command"],
+            "proposal_id": fields["proposal_id"],
+            "collection_path": fields["collection_path"],
+            "provider": fields["provider"],
+            "execution_mode": fields["execution_mode"],
+            "upstream_version": fields["upstream_version"],
+            "status": fields["status"],
+            "target_status": fields["target_status"],
+            "failure_reason": fields["failure_reason"],
+            "warnings": fields["warnings"],
+            "report": report,
+            "report_sha256": report_sha,
+            "created_at_ms": row["created_at_ms"],
+        }
+
+    # proposals
+    def create_collection_proposal(self, proposal_id: str, url: str, title: str, snippet: str,
+                                   domain: str, score: float | int | None, provider: str, *,
+                                   actor: str = "local", idempotency_key: str) -> dict[str, Any]:
+        pid = self._proposal_id(proposal_id)
+        clean_url = _validate_collection_url(url)
+        clean_title = _clean_text(title, max_len=_COLLECTION_MAX_TITLE)
+        clean_snippet = _clean_collection_snippet(snippet)
+        clean_domain = _clean_collection_domain(domain)
+        clean_score = _collection_score(score)
+        clean_provider = _validate_provider(provider)
+        data = {
+            "proposal_id": pid,
+            "url": clean_url,
+            "title": clean_title,
+            "snippet": clean_snippet,
+            "domain": clean_domain,
+            "score": clean_score,
+            "provider": clean_provider,
+        }
+
+        def op():
+            existing = self.db.execute(
+                f"SELECT {self._COLLECTION_PROPOSAL_COLUMNS} FROM collection_proposals "
+                "WHERE proposal_id=?",
+                (pid,),
+            ).fetchone()
+            if existing is not None:
+                stored_score = existing["score"]
+                same_score = (
+                    (stored_score is None and clean_score is None)
+                    or (stored_score is not None and clean_score is not None
+                        and float(stored_score) == clean_score)
+                )
+                if (existing["url"] != clean_url
+                        or existing["title"] != clean_title
+                        or existing["snippet"] != clean_snippet
+                        or existing["domain"] != clean_domain
+                        or existing["provider"] != clean_provider
+                        or not same_score):
+                    raise Conflict()
+                result = self._collection_proposal_dict(existing)
+                result["existing"] = True
+                return result
+            same_url = self.db.execute(
+                "SELECT proposal_id FROM collection_proposals WHERE url=?", (clean_url,)
+            ).fetchone()
+            if same_url is not None:
+                raise Conflict()
+            # The approval source_id is derived as proposal_id.lower(), so two
+            # proposal ids differing only by case would alias one source.
+            alias = self.db.execute(
+                "SELECT proposal_id FROM collection_proposals WHERE lower(proposal_id)=?",
+                (pid.lower(),),
+            ).fetchone()
+            if alias is not None:
+                raise Conflict()
+            now = _now()
+            self.db.execute(
+                "INSERT INTO collection_proposals(proposal_id,url,title,snippet,domain,score,"
+                "provider,status,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,'pending',?,?)",
+                (pid, clean_url, clean_title, clean_snippet, clean_domain, clean_score,
+                 clean_provider, now, now),
+            )
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_PROPOSAL_COLUMNS} FROM collection_proposals "
+                "WHERE proposal_id=?",
+                (pid,),
+            ).fetchone()
+            result = self._collection_proposal_dict(row)
+            result["existing"] = False
+            return result
+
+        return self._write("collection.proposal.create", data, idempotency_key, actor, op,
+                           subject_type="collection_proposal", subject_id=pid)
+
+    def get_collection_proposal(self, proposal_id: str) -> dict[str, Any]:
+        pid = self._proposal_id(proposal_id)
+
+        def read():
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_PROPOSAL_COLUMNS} FROM collection_proposals "
+                "WHERE proposal_id=?",
+                (pid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound()
+            return self._collection_proposal_dict(row)
+
+        return self._snapshot_read(read)
+
+    def list_collection_proposals(self) -> list[dict[str, Any]]:
+        def read():
+            rows = self.db.execute(
+                f"SELECT {self._COLLECTION_PROPOSAL_COLUMNS} FROM collection_proposals "
+                "ORDER BY created_at_ms,proposal_id"
+            ).fetchall()
+            return [self._collection_proposal_dict(row) for row in rows]
+
+        return self._snapshot_read(read)
+
+    # approvals
+    def approve_collection(self, proposal_id: str, *, path: str, access: str, processing: str,
+                           raw_retention: str, rights_basis: str, reviewer: str,
+                           actor: str = "local", idempotency_key: str) -> dict[str, Any]:
+        pid = self._proposal_id(proposal_id)
+        if not isinstance(path, str) or path not in _COLLECTION_PATHS:
+            raise InvalidInput()
+        for value in (access, processing, raw_retention):
+            if not isinstance(value, str) or value not in _COLLECTION_GRANT_VALUES:
+                raise InvalidInput()
+        clean_rights = _clean_safe_text(rights_basis, max_len=_COLLECTION_MAX_RIGHTS_BASIS)
+        clean_reviewer = _clean_safe_text(reviewer, max_len=_COLLECTION_MAX_REVIEWER)
+        source_id = self._id(pid.lower())
+        data = {
+            "proposal_id": pid,
+            "path": path,
+            "access": access,
+            "processing": processing,
+            "raw_retention": raw_retention,
+            "rights_basis": clean_rights,
+            "reviewer": clean_reviewer,
+        }
+
+        def op():
+            proposal = self.db.execute(
+                "SELECT proposal_id,url,title,domain FROM collection_proposals WHERE proposal_id=?",
+                (pid,),
+            ).fetchone()
+            if proposal is None:
+                raise NotFound()
+            now = _now()
+            source = self.db.execute(
+                "SELECT lifecycle,title FROM sources WHERE source_id=?", (source_id,)
+            ).fetchone()
+            if source is None:
+                source_title = (proposal["title"] or "").strip()[:512]
+                if not source_title:
+                    source_title = (proposal["domain"] or proposal["url"] or source_id).strip()[:512]
+                if not source_title:
+                    source_title = source_id
+                self.db.execute(
+                    "INSERT INTO sources(source_id,title,lifecycle,auth_revision,created_at_ms,updated_at_ms) "
+                    "VALUES(?,?,'active',0,?,?)",
+                    (source_id, source_title, now, now),
+                )
+            elif source["lifecycle"] != "active":
+                raise Conflict()
+            grant = self.db.execute(
+                "SELECT granted,grant_revision FROM source_grants "
+                "WHERE source_id=? AND principal=?",
+                (source_id, actor),
+            ).fetchone()
+            if grant is None:
+                self.db.execute(
+                    "INSERT INTO source_grants(source_id,principal,granted,grant_revision,changed_at_ms) "
+                    "VALUES(?,?,1,1,?)",
+                    (source_id, actor, now),
+                )
+                self.db.execute(
+                    "UPDATE sources SET auth_revision=auth_revision+1,updated_at_ms=? "
+                    "WHERE source_id=?",
+                    (now, source_id),
+                )
+            elif grant["granted"] != 1:
+                self.db.execute(
+                    "UPDATE source_grants SET granted=1,grant_revision=grant_revision+1,"
+                    "changed_at_ms=? WHERE source_id=? AND principal=?",
+                    (now, source_id, actor),
+                )
+                self.db.execute(
+                    "UPDATE sources SET auth_revision=auth_revision+1,updated_at_ms=? "
+                    "WHERE source_id=?",
+                    (now, source_id),
+                )
+            existing = self.db.execute(
+                "SELECT approval_revision,state FROM collection_approvals WHERE proposal_id=?",
+                (pid,),
+            ).fetchone()
+            if existing is None:
+                revision = 1
+                self.db.execute(
+                    "INSERT INTO collection_approvals(proposal_id,source_id,approval_revision,"
+                    "collection_path,access,processing,raw_retention,rights_basis,reviewer,"
+                    "state,failure_reason,approved_at_ms,updated_at_ms) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,'approved',NULL,?,?)",
+                    (pid, source_id, revision, path, access, processing, raw_retention,
+                     clean_rights, clean_reviewer, now, now),
+                )
+            else:
+                old_revision = existing["approval_revision"]
+                if not _is_int(old_revision) or old_revision < 1:
+                    raise InvariantViolation()
+                revision = old_revision + 1
+                self.db.execute(
+                    "UPDATE collection_approvals SET source_id=?,approval_revision=?,"
+                    "collection_path=?,access=?,processing=?,raw_retention=?,rights_basis=?,"
+                    "reviewer=?,state='approved',failure_reason=NULL,approved_at_ms=?,"
+                    "updated_at_ms=? WHERE proposal_id=?",
+                    (source_id, revision, path, access, processing, raw_retention,
+                     clean_rights, clean_reviewer, now, now, pid),
+                )
+            self.db.execute(
+                "UPDATE collection_proposals SET status='approved',updated_at_ms=? "
+                "WHERE proposal_id=?",
+                (now, pid),
+            )
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_APPROVAL_COLUMNS} FROM collection_approvals a "
+                "JOIN collection_proposals p ON p.proposal_id=a.proposal_id "
+                "WHERE a.proposal_id=?",
+                (pid,),
+            ).fetchone()
+            return self._collection_approval_dict(row)
+
+        return self._write("collection.approve", data, idempotency_key, actor, op,
+                           subject_type="collection_approval", subject_id=pid)
+
+    def get_collection_approval(self, proposal_id: str) -> dict[str, Any]:
+        pid = self._proposal_id(proposal_id)
+
+        def read():
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_APPROVAL_COLUMNS} FROM collection_approvals a "
+                "JOIN collection_proposals p ON p.proposal_id=a.proposal_id "
+                "WHERE a.proposal_id=?",
+                (pid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound()
+            return self._collection_approval_dict(row)
+
+        return self._snapshot_read(read)
+
+    def mark_collection_reapproval(self, proposal_id: str, failure_reason: str, *,
+                                   actor: str = "local", idempotency_key: str) -> dict[str, Any]:
+        pid = self._proposal_id(proposal_id)
+        clean_reason = _clean_safe_text(failure_reason, max_len=_COLLECTION_MAX_REASON)
+        data = {"proposal_id": pid, "failure_reason": clean_reason}
+
+        def op():
+            approval = self.db.execute(
+                "SELECT state FROM collection_approvals WHERE proposal_id=?", (pid,)
+            ).fetchone()
+            if approval is None:
+                raise NotFound()
+            if approval["state"] not in ("approved", "reapproval_required"):
+                raise Conflict()
+            now = _now()
+            self.db.execute(
+                "UPDATE collection_approvals SET state='reapproval_required',"
+                "failure_reason=?,updated_at_ms=? WHERE proposal_id=?",
+                (clean_reason, now, pid),
+            )
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_APPROVAL_COLUMNS} FROM collection_approvals a "
+                "JOIN collection_proposals p ON p.proposal_id=a.proposal_id "
+                "WHERE a.proposal_id=?",
+                (pid,),
+            ).fetchone()
+            return self._collection_approval_dict(row)
+
+        return self._write("collection.reapproval", data, idempotency_key, actor, op,
+                           subject_type="collection_approval", subject_id=pid)
+
+    # runs
+    def save_collection_run(self, run_id: str, report: dict[str, Any], *,
+                            actor: str = "local", idempotency_key: str) -> dict[str, Any]:
+        rid = self._id(run_id)
+        if not isinstance(report, dict):
+            raise InvalidInput()
+        fields = self._collection_run_fields(report)
+        command = fields["command"]
+        proposal_id = fields["proposal_id"]
+        collection_path = fields["collection_path"]
+        provider = fields["provider"]
+        execution_mode = fields["execution_mode"]
+        upstream_version = fields["upstream_version"]
+        status = fields["status"]
+        target_status = fields["target_status"]
+        failure_reason = fields["failure_reason"]
+        warnings_json = fields["warnings_json"]
+        report_json = fields["report_json"]
+        report_sha = fields["report_sha256"]
+        data = {"run_id": rid, "report": report}
+
+        def op():
+            existing = self.db.execute(
+                f"SELECT {self._COLLECTION_RUN_COLUMNS} FROM collection_runs WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            if existing is not None:
+                same = (
+                    existing["command"] == command
+                    and existing["proposal_id"] == proposal_id
+                    and existing["collection_path"] == collection_path
+                    and existing["provider"] == provider
+                    and existing["execution_mode"] == execution_mode
+                    and existing["upstream_version"] == upstream_version
+                    and existing["status"] == status
+                    and existing["target_status"] == target_status
+                    and existing["failure_reason"] == failure_reason
+                    and existing["warnings_json"] == warnings_json
+                    and existing["report_json"] == report_json
+                    and existing["report_sha256"] == report_sha
+                )
+                if not same:
+                    raise Conflict()
+                result = self._collection_run_dict(existing)
+                result["existing"] = True
+                return result
+            now = _now()
+            self.db.execute(
+                "INSERT INTO collection_runs(run_id,command,proposal_id,collection_path,provider,"
+                "execution_mode,upstream_version,status,target_status,failure_reason,warnings_json,"
+                "report_json,report_sha256,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, command, proposal_id, collection_path, provider, execution_mode,
+                 upstream_version, status, target_status, failure_reason, warnings_json,
+                 report_json, report_sha, now),
+            )
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_RUN_COLUMNS} FROM collection_runs WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            result = self._collection_run_dict(row)
+            result["existing"] = False
+            return result
+
+        return self._write("collection.run.save", data, idempotency_key, actor, op,
+                           subject_type="collection_run", subject_id=rid)
+
+    def get_collection_run(self, run_id: str) -> dict[str, Any]:
+        rid = self._id(run_id)
+
+        def read():
+            row = self.db.execute(
+                f"SELECT {self._COLLECTION_RUN_COLUMNS} FROM collection_runs WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound()
+            return self._collection_run_dict(row)
+
+        return self._snapshot_read(read)
+
+    def list_collection_runs(self, *, proposal_id: str | None = None) -> list[dict[str, Any]]:
+        pid = None if proposal_id is None else self._proposal_id(proposal_id)
+
+        def read():
+            if pid is None:
+                rows = self.db.execute(
+                    f"SELECT {self._COLLECTION_RUN_COLUMNS} FROM collection_runs "
+                    "ORDER BY created_at_ms,rowid"
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    f"SELECT {self._COLLECTION_RUN_COLUMNS} FROM collection_runs "
+                    "WHERE proposal_id=? ORDER BY created_at_ms,rowid",
+                    (pid,),
+                ).fetchall()
+            return [self._collection_run_dict(row) for row in rows]
+
+        return self._snapshot_read(read)
+
+    # provider usage
+    def get_provider_usage(self, provider: str, period: str) -> int:
+        clean_provider = _validate_provider(provider)
+        clean_period = _validate_period(period)
+
+        def read():
+            row = self.db.execute(
+                "SELECT credits FROM provider_usage WHERE provider=? AND period=?",
+                (clean_provider, clean_period),
+            ).fetchone()
+            if row is None:
+                return 0
+            credits = row["credits"]
+            if not _is_int(credits) or credits < 0:
+                raise InvariantViolation()
+            return credits
+
+        return self._snapshot_read(read)
+
+    def add_provider_usage(self, provider: str, period: str, credits: int, *,
+                           actor: str = "local", idempotency_key: str) -> dict[str, Any]:
+        clean_provider = _validate_provider(provider)
+        clean_period = _validate_period(period)
+        if not _is_int(credits) or credits < 0 or credits > _SQLITE_MAX_INT:
+            raise InvalidInput()
+        data = {"provider": clean_provider, "period": clean_period, "credits": credits}
+
+        def op():
+            row = self.db.execute(
+                "SELECT credits FROM provider_usage WHERE provider=? AND period=?",
+                (clean_provider, clean_period),
+            ).fetchone()
+            old = 0 if row is None else row["credits"]
+            if not _is_int(old) or old < 0:
+                raise InvariantViolation()
+            new_total = old + credits
+            if new_total > _SQLITE_MAX_INT:
+                raise InvalidInput()
+            now = _now()
+            self.db.execute(
+                "INSERT INTO provider_usage(provider,period,credits,updated_at_ms) "
+                "VALUES(?,?,?,?) ON CONFLICT(provider,period) DO UPDATE SET "
+                "credits=excluded.credits,updated_at_ms=excluded.updated_at_ms",
+                (clean_provider, clean_period, new_total, now),
+            )
+            return {
+                "provider": clean_provider,
+                "period": clean_period,
+                "credits": new_total,
+            }
+
+        return self._write("provider_usage.add", data, idempotency_key, actor, op,
+                           subject_type="provider_usage",
+                           subject_id=f"{clean_provider}:{clean_period}")
+
     # -------------------------------------------------------------- audit/status
     def list_events(self, *, limit: int = 100, event_type: str | None = None,
                     subject_type: str | None = None, subject_id: str | None = None):
@@ -3389,6 +4387,105 @@ class SourceRepository:
                                 add_issue("pipeline_run")
                             if _digest(row["report_json"]) != row["report_sha256"]:
                                 add_issue("pipeline_run")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "collection_proposals" in tables:
+                    try:
+                        for row in self.db.execute(
+                            "SELECT proposal_id,url,title,snippet,domain,score,provider,status,"
+                            "created_at_ms,updated_at_ms FROM collection_proposals"
+                        ).fetchall():
+                            try:
+                                self._collection_proposal_dict(row)
+                            except NMLError:
+                                add_issue("collection_proposal")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "collection_approvals" in tables:
+                    try:
+                        for row in self.db.execute(
+                            "SELECT proposal_id,source_id,approval_revision,collection_path,"
+                            "access,processing,raw_retention,rights_basis,reviewer,state,"
+                            "failure_reason,approved_at_ms,updated_at_ms FROM collection_approvals"
+                        ).fetchall():
+                            if (row["state"] not in _COLLECTION_APPROVAL_STATES
+                                    or row["collection_path"] not in _COLLECTION_PATHS):
+                                add_issue("collection_approval")
+                            for key in ("access", "processing", "raw_retention"):
+                                if row[key] not in _COLLECTION_GRANT_VALUES:
+                                    add_issue("collection_approval")
+                            if (not _is_int(row["approval_revision"]) or row["approval_revision"] < 1
+                                    or not _is_int(row["approved_at_ms"])
+                                    or not _is_int(row["updated_at_ms"])
+                                    or not isinstance(row["rights_basis"], str)
+                                    or not row["rights_basis"]
+                                    or not isinstance(row["reviewer"], str)
+                                    or not row["reviewer"]):
+                                add_issue("collection_approval")
+                            if row["state"] == "reapproval_required":
+                                if not isinstance(row["failure_reason"], str) or not row["failure_reason"]:
+                                    add_issue("collection_approval")
+                            elif row["failure_reason"] is not None:
+                                add_issue("collection_approval")
+                            try:
+                                if isinstance(row["rights_basis"], str) and (
+                                    _clean_safe_text(row["rights_basis"], max_len=_COLLECTION_MAX_RIGHTS_BASIS)
+                                    != row["rights_basis"]
+                                ):
+                                    add_issue("collection_approval")
+                                if isinstance(row["reviewer"], str) and (
+                                    _clean_safe_text(row["reviewer"], max_len=_COLLECTION_MAX_REVIEWER)
+                                    != row["reviewer"]
+                                ):
+                                    add_issue("collection_approval")
+                                if isinstance(row["failure_reason"], str) and (
+                                    _clean_safe_text(row["failure_reason"], max_len=_COLLECTION_MAX_REASON)
+                                    != row["failure_reason"]
+                                ):
+                                    add_issue("collection_approval")
+                            except NMLError:
+                                add_issue("collection_approval")
+                            if self.db.execute(
+                                "SELECT 1 FROM collection_proposals WHERE proposal_id=?",
+                                (row["proposal_id"],),
+                            ).fetchone() is None:
+                                add_issue("collection_approval_ref")
+                            if self.db.execute(
+                                "SELECT 1 FROM sources WHERE source_id=?", (row["source_id"],)
+                            ).fetchone() is None:
+                                add_issue("collection_approval_ref")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "collection_runs" in tables:
+                    try:
+                        for row in self.db.execute(
+                            "SELECT run_id,command,proposal_id,collection_path,provider,"
+                            "execution_mode,upstream_version,status,target_status,failure_reason,"
+                            "warnings_json,report_json,report_sha256,created_at_ms "
+                            "FROM collection_runs"
+                        ).fetchall():
+                            try:
+                                self._collection_run_dict(row)
+                            except NMLError:
+                                add_issue("collection_run")
+                    except sqlite3.Error:
+                        add_issue("storage_error")
+
+                if "provider_usage" in tables:
+                    try:
+                        for row in self.db.execute(
+                            "SELECT provider,period,credits,updated_at_ms FROM provider_usage"
+                        ).fetchall():
+                            if (not isinstance(row["provider"], str)
+                                    or not _PROVIDER_RE.fullmatch(row["provider"])
+                                    or not isinstance(row["period"], str)
+                                    or not _PERIOD_RE.fullmatch(row["period"])
+                                    or not _is_int(row["credits"]) or row["credits"] < 0
+                                    or not _is_int(row["updated_at_ms"])):
+                                add_issue("provider_usage")
                     except sqlite3.Error:
                         add_issue("storage_error")
 

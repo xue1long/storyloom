@@ -1468,7 +1468,7 @@ class SourceSliceTests(unittest.TestCase):
         self.assertTrue(self.r.doctor()["ok"], self.r.doctor())
 
     def test_schema_version_exposes_new_tables(self):
-        self.assertEqual(4, SCHEMA_VERSION)
+        self.assertEqual(5, SCHEMA_VERSION)
         self.assertEqual(SCHEMA_VERSION, self.r.status()["schema_version"])
         tables = {
             row[0]

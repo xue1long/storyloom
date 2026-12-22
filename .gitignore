@@ -9,3 +9,4 @@ backups/
 *.bak
 *.rollback-*
 .DS_Store
+config/collection.local.json

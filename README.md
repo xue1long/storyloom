@@ -9,14 +9,18 @@
 
 ## 范围与状态
 
-- 当前实现为本地离线工程候选（SQLite 单一事务权威，schema v4），不依赖第三方包，仅使用 Python 标准库与 `sqlite3`。
+- 当前实现为本地离线工程候选（SQLite 单一事务权威，schema v5），不依赖第三方包，仅使用 Python 标准库与 `sqlite3`。
 - V1.2 R1–R2 已补完：
   - **本地正文 ingest**：授权来源正文规范化、段落锚点 `p0001...`、`raw_retention=allowed|denied`（`denied` 不保存原文，仅保存摘要、锚点元数据与权利标记）。
   - **provider-neutral 离线 pipeline**：`Extract → Distill → Validate → 待审`，仅使用离线 fixture provider，不联网、不调用真实模型；dry-run 零写入、零候选合法、永不 approve、失败保留已完成阶段、幂等与 run 记录持久化。
   - **quality**：G01–G06 确定性门禁与 Q01–Q06 审阅准备，只给 PASS/NEEDS_REVIEW/REJECT 审阅建议，不产生批准。
   - **合成 P0 样本**：5 份明确合成样本 M02 人物、M04 情节、M05 冲突、M06 场景、M11 信息控制，见 `storyloom/tests/fixtures/pipeline_p0_samples.json`。
   - **schema v4 与触发器校验**：`source_ingest_meta` 不可变 marker + `anchors_manifest_sha256` + `no_update`/`no_delete`/`no_replace` 触发器；Repository 初始化与运行期校验必需触发器（缺失/弱化 fail-closed）；`doctor` 以规范化定义诊断触发器且只读不修复。
-- P2/Firecrawl 外部采集不在本仓库当前范围；真实模型/真实内容/人工审核/生产数据/外部集成未验证或未授权。
+- **P1–P2 全离线采集适配器已恢复（本仓库本地新增，非源候选导入）**：
+  - `storyloom/collection/` 移植旧 `nml.py` 的 Firecrawl FX1（local-only `/v2/scrape`）、Tavily discover/extract、`direct_origin_fetch`、`manual_import` 适配层；不恢复旧文件库权威，采集结果统一经 `SourceRepository.ingest_text` 进入 SQLite 权威库。
+  - schema v5 新增 `collection_proposals`、`collection_approvals`、`collection_runs`、`provider_usage`；v4 库在 `initialize=True` 时单事务升级到 v5（失败回滚、数据保留），只读打开 v4 报 `SchemaMismatch`。
+  - 默认配置 `config/collection.example.json` 全部禁用；只有显式 `collection` 命令并配置本地 `config/collection.local.json`（gitignore）后才可能发起网络请求；测试全部注入 transport、不访问真实网络。真实联网采集（P3）仍 `NOT_RUN`，需另行授权。
+  - 真实模型/真实内容/人工审核/生产数据/R3–R5/FX2+ 外部集成未验证或未授权。详见 `docs/collection-offline-p1-p2.md`。
 
 ## 独立验证
 
@@ -31,14 +35,15 @@
 
 | 文件 | 职责 |
 |---|---|
-| `storyloom/sqlite_source.py` | SQLite schema v4、单事务 Repository/UseCase：来源/授权/版本、Candidate、MaterialCard/Revision、审批绑定与撤销、权威查询、派生索引、事件与 doctor；正文 ingest/锚点/段落、pipeline run 持久化、`source_ingest_meta` marker 与触发器初始化/运行期校验 |
-| `storyloom/nml_cli.py` | 统一安全 CLI：JSON 输出、错误分类与退出码、只读命令不建库、成功响应去除宿主绝对路径；含 `source ingest/anchors/paragraphs`、`pipeline run/show/list` |
+| `storyloom/sqlite_source.py` | SQLite schema v5、单事务 Repository/UseCase：来源/授权/版本、Candidate、MaterialCard/Revision、审批绑定与撤销、权威查询、派生索引、事件与 doctor；正文 ingest/锚点/段落、pipeline run 持久化、`source_ingest_meta` marker 与触发器初始化/运行期校验；采集提案/审批/运行/额度记录与 v4→v5 升级 |
+| `storyloom/nml_cli.py` | 统一安全 CLI：JSON 输出、错误分类与退出码、只读命令不建库、成功响应去除宿主绝对路径；含 `source ingest/anchors/paragraphs`、`pipeline run/show/list`、`collection discover/proposals/proposal/approval/approve-source/collect/runs/run` |
 | `storyloom/pipeline.py` | provider-neutral 离线 `Extract → Distill → Validate → 待审` 编排：离线 fixture provider、dry-run 零写入、零候选合法、永不 approve、失败保留已完成阶段、幂等与 run 报告 |
 | `storyloom/quality.py` | 确定性 G01–G06 门禁与 Q01–Q06 审阅准备/建议、指纹与近似提示；只给建议，不产生批准 |
+| `storyloom/collection/` | 离线采集适配层：`config.py`（统一配置、默认禁用）、`firecrawl.py`（FX1 校验/解析/重试/transport）、`direct_origin.py`（URL/私网拦截、无重定向抓取、HTML 转文本）、`tavily.py`（discover/extract）、`service.py`（提案/审批/采集编排、额度、失败重审批、安全运行报告） |
 | `storyloom/migration.py` | 显式只读旧数据迁移：预检/拒绝/歧义报告、dry-run、单事务导入与迁移前备份 |
 | `storyloom/backup.py` | SQLite 一致性备份、校验与显式恢复辅助 |
 | `storyloom/source_cli.py` | Source 切片小型 CLI（步骤2 兼容入口） |
-| `storyloom/tests/` | 5 个测试模块：`test_sqlite_source_slice.py`、`test_core_repository.py`、`test_nml_cli.py`、`test_migration_backup.py`、`test_pipeline.py`；合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份 P0 样本） |
+| `storyloom/tests/` | 8 个测试模块：`test_sqlite_source_slice.py`、`test_core_repository.py`、`test_nml_cli.py`、`test_migration_backup.py`、`test_pipeline.py`、`test_collection_adapters.py`、`test_collection_repository.py`、`test_collection_service.py`；合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份 P0 样本） |
 
 ## 快速开始
 
@@ -73,6 +78,14 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 pipeline run --source-
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 pipeline show run-1
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 pipeline list --source-id src-1 --version-id v-ingest
 
+# 采集提案/审批/采集（P1–P2 离线适配层；默认配置全部禁用，真实联网需本地启用配置并另行授权）
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection discover --query "示例研究主题" --dry-run
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection proposals
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection approve-source PROP-<id> --path direct_origin_fetch --access allowed --processing allowed --raw-retention denied --rights-basis "documented permission" --reviewer "<name>" --key k-approve
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection collect PROP-<id> --dry-run
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection approval PROP-<id>
+python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 collection runs --proposal-id PROP-<id>
+
 # 显式迁移（默认 dry-run；--apply 前先备份）
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 migrate .\legacy-root --dry-run
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 migrate .\legacy-root --apply --backup .\backup.sqlite3
@@ -82,7 +95,7 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup --output .\back
 python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup.sqlite3
 ```
 
-完整命令参数与错误码见 `python -m storyloom.nml_cli --help`（子命令可用 `source --help`、`pipeline --help` 查看）。输入 JSON 仅来自显式文件参数或 stdin（上限 2,000,000 字节）；错误输出为单行安全 JSON，不包含 traceback、SQL、原始内容或宿主绝对路径。`pipeline run` 的 `--dry-run` 只读、在缺库时也不建库且不需要 `--key`；非 dry-run 需要 `--key`，返回内容仅为待审草稿与安全 run 报告。
+完整命令参数与错误码见 `python -m storyloom.nml_cli --help`（子命令可用 `source --help`、`pipeline --help`、`collection --help` 查看）。`collection` 的配置示例为 `config/collection.example.json`（默认 `enabled=false`）；本地配置 `config/collection.local.json` 已 gitignore；Tavily 密钥只从环境变量 `TAVILY_API_KEY` 读取。真实联网采集属于 P3 未授权范围，先仅做离线/合成验证。输入 JSON 仅来自显式文件参数或 stdin（上限 2,000,000 字节）；错误输出为单行安全 JSON，不包含 traceback、SQL、原始内容或宿主绝对路径。`pipeline run` 的 `--dry-run` 只读、在缺库时也不建库且不需要 `--key`；非 dry-run 需要 `--key`，返回内容仅为待审草稿与安全 run 报告。
 
 ## 数据与事务不变量
 
@@ -92,13 +105,16 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup
 - **正文 ingest 与锚点**：文本规范化（`\r\n`/`\r` → `\n`、逐行去尾空白、去首尾空行）后按空行切分段落并锚定 `p0001...`；`raw_retention=denied` 不存原文，仅存哈希与锚点元数据，`get_paragraphs` 按 fail-closed 拒绝。`source_ingest_meta`（`ingested`/`metadata_only` marker）与 `anchors_manifest_sha256` 不可变，并受 `no_update`/`no_delete`/`no_replace` 触发器保护；摘要/锚点篡改或删除均 fail-closed。
 - **触发器门禁**：Repository 初始化与运行期读写快照校验 7 个必需触发器（`events`、`card_revisions`、`source_ingest_meta` 的不可变触发器），缺失/弱化抛 `SchemaMismatch`；`doctor` 以规范化定义只读诊断并报告 `schema_triggers`，不自动修复。
 - **pipeline 与 quality 边界**：pipeline 仅使用离线 fixture provider，不联网、不调用真实模型，永不 approve；gate/review 结果（PASS/NEEDS_REVIEW/REJECT）只是审阅建议，不构成批准。
+- **采集审批与失败处理**：`collection_proposals` 仅保存发现元数据（不抓正文）；`approve-source` 必须显式给出 path、access/processing/raw_retention、rights_basis 与 reviewer，并绑定 proposal/URL；`collect` 只按批准路径执行，失败后审批转 `reapproval_required` 并记录安全失败分类，不自动切换路径；`collection_runs` 报告经安全校验并绑定摘要；`provider_usage` 记录月度额度。所有成功采集正文统一经 `ingest_text` 进入 SQLite 权威库，`raw_retention=denied` 不保存原文。
 - **失败关闭**：来源撤权/失效、版本或证据摘要不符、证据缺失、schema 缺失/不匹配、缺库只读查询均拒绝；派生索引损坏不改变权威资格。
 - **不可变审计**：`events` 与 `card_revisions` 受不变量/触发器保护。
 - **幂等可追溯**：所有写操作接受幂等键与 actor；pipeline 以确定性 ID/幂等键复用已有资产；未知结果先核对权威状态，不盲目重放。
 
 ## 威胁模型与明确非目标
 
-本候选按**本地单用户、可信宿主**设计。宿主需通过目录 ACL/运行方式确保模型或普通消费者不能改写权威数据库、备份或可执行文件。明确不保证：同 OS 权限主体整体替换/回滚数据库或备份；UNC/网络共享、Windows junction/reparse point 等特殊路径及 TOCTOU；硬件/断电故障；分布式多机并发；真实模型或 Firecrawl 外部行为与内容质量。真实模型/真实内容/人工审核/外部采集/R3–R5 及完整 TX 矩阵仍为 `NOT_RUN`，不得据此宣称生产可用。
+本候选按**本地单用户、可信宿主**设计。宿主需通过目录 ACL/运行方式确保模型或普通消费者不能改写权威数据库、备份或可执行文件。明确不保证：同 OS 权限主体整体替换/回滚数据库或备份；UNC/网络共享、Windows junction/reparse point 等特殊路径及 TOCTOU；硬件/断电故障；分布式多机并发；真实模型或 Firecrawl 外部行为与内容质量。
+
+采集适配层（P1–P2）仅提供离线可测试的适配器与本地配置门禁：Firecrawl 仅允许 loopback local-only 端点、拒绝 Cloud/非 local 响应与重定向/截断/导航内容；direct_origin 仅允许显式 allowlist HTTPS 域名；Tavily 默认禁用、仅显式启用并读取 `TAVILY_API_KEY`。Firecrawl Local 的 DNS guard、真实联网 P3、AGPL-3.0 与来源许可条款仍为 `NOT_RUN`/OPEN；真实模型/真实内容/人工审核/生产数据/R3–R5 及完整 TX 矩阵仍为 `NOT_RUN`，不得据此宣称生产可用。
 
 ## 测试
 
@@ -106,7 +122,7 @@ python -m storyloom.nml_cli --db .\data\storyloom.sqlite3 backup-verify .\backup
 python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 ```
 
-拆仓后本独立仓库实际运行结果（2026-12-22）：**Ran 127 tests in 44.967s — OK**（退出码 0）。覆盖 5 个测试模块（Source 切片、Core 仓库、CLI、迁移/备份、离线 pipeline/quality）及合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份明确合成 P0 样本）。源仓库同候选全量 164 tests OK（含 legacy `test_nml.py` 37 项）；该旧测试不随本仓库迁移，因此本仓库测试数为 127。验证结果以本仓库最终测试记录与提交为准；已冻结的产品/测试/安全历史证据见 `docs/`。
+拆仓后本独立仓库实际运行结果（2026-12-22，采集 P1–P2 全离线恢复后）：**Ran 220 tests in 27.073s — OK**（退出码 0）。覆盖 8 个测试模块（Source 切片、Core 仓库、CLI、迁移/备份、离线 pipeline/quality、采集适配器、采集 Repository、采集 service/CLI 端到端）及合成 fixture `storyloom/tests/fixtures/pipeline_p0_samples.json`（5 份明确合成 P0 样本）。此前的拆仓基线为 127 tests OK（源仓库同候选全量 164 tests 含不迁移的 legacy `test_nml.py` 37 项），详见 `docs/collection-offline-p1-p2.md`。验证结果以本仓库最终测试记录与提交为准；已冻结的产品/测试/安全历史证据见 `docs/`。
 
 ## 目录
 
@@ -116,6 +132,8 @@ storyloom/                      # 本独立仓库根目录
 ├── LICENSE
 ├── PROVENANCE.md
 ├── .gitignore
+├── config/
+│   └── collection.example.json   # 默认禁用；本地 collection.local.json 已 gitignore
 ├── docs/
 │   ├── product-baseline-v1.1.md
 │   ├── architecture-root-cause-v1.0.md
@@ -127,7 +145,8 @@ storyloom/                      # 本独立仓库根目录
 │   ├── testing-recheck-dd5eb6e.md
 │   ├── security-recheck-dd5eb6e.md
 │   ├── delivery-report-v1.1.md
-│   └── development-report-v1.2-r1r2.md
+│   ├── development-report-v1.2-r1r2.md
+│   └── collection-offline-p1-p2.md
 └── storyloom/
     ├── __init__.py
     ├── sqlite_source.py
@@ -137,6 +156,13 @@ storyloom/                      # 本独立仓库根目录
     ├── migration.py
     ├── backup.py
     ├── source_cli.py
+    ├── collection/
+    │   ├── __init__.py
+    │   ├── config.py
+    │   ├── firecrawl.py
+    │   ├── direct_origin.py
+    │   ├── tavily.py
+    │   └── service.py
     └── tests/
         ├── __init__.py
         ├── test_sqlite_source_slice.py
@@ -144,6 +170,9 @@ storyloom/                      # 本独立仓库根目录
         ├── test_nml_cli.py
         ├── test_migration_backup.py
         ├── test_pipeline.py
+        ├── test_collection_adapters.py
+        ├── test_collection_repository.py
+        ├── test_collection_service.py
         └── fixtures/
             └── pipeline_p0_samples.json
 ```
@@ -151,8 +180,8 @@ storyloom/                      # 本独立仓库根目录
 ## 已知限制
 
 - 迁移仅支持限定旧布局子集；`needs_review`、歧义审批、缺失/非法 `version_order`、多修订历史、旧 P2 审批等按规则拒绝/报告，需人工处理；旧根只读，不隐式双写。
-- 未包含旧文件库 `nml.py`、旧测试 `test_nml.py`、源 `config/`、`prompts/` 与源目录 README；历史报告原件保留在源 `screenwriting-skills` 仓库/归档中作为追溯证据。
-- 真实模型、真实小说内容、人工审核、生产数据、P2/Firecrawl 实机采集与 R3–R5 未纳入验证（`NOT_RUN`）。
+- 未包含旧文件库 `nml.py`、旧测试 `test_nml.py`、源 `config/`、`prompts/` 与源目录 README；历史报告原件保留在源 `screenwriting-skills` 仓库/归档中作为追溯证据。采集适配器只移植了旧 `nml.py` 的适配层，状态与流程改为 Storyloom SQLite 权威库。
+- 真实模型、真实小说内容、人工审核、生产数据、R3–R5 与真实联网采集（P3：Firecrawl Local 实机、Tavily 实网调用、直连外网抓取）未纳入验证（`NOT_RUN`/需另行授权）；FX2+（Map/Search/Batch/Crawl、增量、调度、Cloud）不在范围。
 - 并发 DDL、逐语句硬崩溃/断电注入、Windows junction/mount/UNC/TOCTOU 实机等运行级场景为 `NEEDS_REVIEW`，未验证。
 - pipeline 仅支持离线 fixture provider（不联网、不调用真实模型）；`quality` 的 PASS/NEEDS_REVIEW/REJECT 仅是审阅建议，不产生批准；真实内容质量与真实人工审核未验证。
 

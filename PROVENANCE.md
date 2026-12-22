@@ -33,6 +33,19 @@ Same package rename rule (`novel_material_library` → `storyloom`); no function
 
 Historical legacy implementation (`novel_material_library/nml.py`, old `test_nml.py`), source `config/`, `prompts/`, source directory README, old reports and original evidence remain in the source repository/archive; they are not part of this standalone repository runtime path.
 
+### Post-sync local additions (P1–P2 offline collection adapters, not imported from a source candidate)
+
+Implemented directly in this standalone repository on branch `feat/collection-p1-p2` (owner-approved P1–P2 scope; offline-only). The legacy `nml.py` adapter layer was used as a design/test reference only; no legacy file-library authority was restored and no source-candidate commit is claimed for these additions:
+
+- `storyloom/collection/__init__.py`, `config.py`, `firecrawl.py`, `direct_origin.py`, `tavily.py`, `service.py`
+- `config/collection.example.json` (all providers disabled by default)
+- Schema v5 tables in `storyloom/sqlite_source.py`: `collection_proposals`, `collection_approvals`, `collection_runs`, `provider_usage`; atomic v4→v5 upgrade path
+- CLI `collection` subcommands in `storyloom/nml_cli.py`
+- Tests: `storyloom/tests/test_collection_adapters.py`, `test_collection_repository.py`, `test_collection_service.py`
+- `docs/collection-offline-p1-p2.md`
+
+These additions are offline-only in P1–P2: all tests inject transports, no real network/model calls are made, and real collection (P3) remains NOT_RUN and requires separate owner authorization. Fresh independent test/security verification is required for this branch before merge/push.
+
 Copied documentation snapshot (public/sanitized documents under `docs/`; original internal reports remain authoritative for the source candidate provenance):
 
 - `docs/product-baseline-v1.1.md`

@@ -46,6 +46,7 @@ import argparse
 import contextlib
 import importlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -934,6 +935,167 @@ def _h_backup_verify(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Collection commands (offline adapters; network only through the service)
+# ---------------------------------------------------------------------------
+
+_COLLECTION_REASON_RE = re.compile(r"^[A-Za-z0-9_=.-]{1,64}$")
+_COLLECTION_ERROR_NAMES = (
+    "CollectionError",
+    "CollectionConfigError",
+    "FirecrawlError",
+    "DirectOriginError",
+    "TavilyError",
+)
+
+
+def _collection_blocked_payload(exc: BaseException) -> dict[str, Any]:
+    reason = getattr(exc, "reason", None)
+    if not isinstance(reason, str) or not _COLLECTION_REASON_RE.fullmatch(reason):
+        reason = "collection_failed"
+    return {
+        "status": "blocked",
+        "ok": False,
+        "error_code": "collection_blocked",
+        "message": "collection operation blocked",
+        "failure_reason": reason,
+    }
+
+
+def _collection_exception_types(service_module: Any) -> tuple[type, ...]:
+    found = []
+    for name in _COLLECTION_ERROR_NAMES:
+        candidate = getattr(service_module, name, None)
+        if isinstance(candidate, type) and issubclass(candidate, BaseException):
+            found.append(candidate)
+    return tuple(found)
+
+
+def _run_collection(operation: Any) -> tuple[dict[str, Any], int]:
+    service_module = _load_optional("collection.service")
+    try:
+        out = operation(service_module)
+    except Exception as exc:
+        error_types = _collection_exception_types(service_module)
+        if error_types and isinstance(exc, error_types):
+            return _collection_blocked_payload(exc), 2
+        raise
+    return _ok(out)
+
+
+def _h_collection_discover(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.key:
+        raise _CliError("invalid_args", "idempotency key is required")
+
+    def operation(service_module: Any) -> Any:
+        discover = getattr(service_module, "discover", None)
+        if not callable(discover):
+            raise _CliError("unsupported", "collection discovery is not supported")
+        with _repo(args.db, initialize=not dry_run) as repository:
+            return discover(
+                repository,
+                args.query,
+                config=args.config,
+                api_key=os.environ.get("TAVILY_API_KEY") or None,
+                dry_run=dry_run,
+                run_id=args.run_id,
+                actor=DEFAULT_ACTOR,
+                idempotency_key=args.key,
+                transport=None,
+            )
+
+    return _run_collection(operation)
+
+
+def _h_collection_proposals(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.list_collection_proposals()
+    return _ok(out)
+
+
+def _h_collection_proposal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        proposal = repository.get_collection_proposal(args.proposal_id)
+        try:
+            approval = repository.get_collection_approval(args.proposal_id)
+        except _sqlite_source.NotFound:
+            approval = None
+    result = dict(proposal)
+    result["approval"] = approval
+    return _ok(result)
+
+
+def _h_collection_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.get_collection_approval(args.proposal_id)
+    return _ok(out)
+
+
+def _h_collection_approve_source(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if not args.key:
+        raise _CliError("invalid_args", "idempotency key is required")
+
+    def operation(service_module: Any) -> Any:
+        approve_source = getattr(service_module, "approve_source", None)
+        if not callable(approve_source):
+            raise _CliError("unsupported", "collection approval is not supported")
+        with _repo(args.db) as repository:
+            return approve_source(
+                repository,
+                args.proposal_id,
+                path=args.path,
+                access=args.access,
+                processing=args.processing,
+                raw_retention=args.raw_retention,
+                rights_basis=args.rights_basis,
+                reviewer=args.reviewer,
+                run_id=args.run_id,
+                actor=DEFAULT_ACTOR,
+                idempotency_key=args.key,
+            )
+
+    return _run_collection(operation)
+
+
+def _h_collection_collect(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    dry_run = bool(args.dry_run)
+    if not dry_run and not args.key:
+        raise _CliError("invalid_args", "idempotency key is required")
+
+    def operation(service_module: Any) -> Any:
+        collect_source = getattr(service_module, "collect", None)
+        if not callable(collect_source):
+            raise _CliError("unsupported", "collection is not supported")
+        with _repo(args.db, initialize=not dry_run) as repository:
+            return collect_source(
+                repository,
+                args.proposal_id,
+                config=args.config,
+                input_path=args.input,
+                dry_run=dry_run,
+                run_id=args.run_id,
+                actor=DEFAULT_ACTOR,
+                idempotency_key=args.key,
+                api_key=os.environ.get("TAVILY_API_KEY") or None,
+                transport=None,
+            )
+
+    return _run_collection(operation)
+
+
+def _h_collection_runs(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.list_collection_runs(proposal_id=args.proposal_id)
+    return _ok(out)
+
+
+def _h_collection_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    with _repo(args.db, initialize=False) as repository:
+        out = repository.get_collection_run(args.run_id)
+    return _ok(out)
+
+
 _HANDLERS = {
     "register": _h_register,
     "grant": _h_grant,
@@ -967,6 +1129,14 @@ _HANDLERS = {
     "migrate": _h_migrate,
     "backup": _h_backup,
     "backup-verify": _h_backup_verify,
+    "collection.discover": _h_collection_discover,
+    "collection.proposals": _h_collection_proposals,
+    "collection.proposal": _h_collection_proposal,
+    "collection.approval": _h_collection_approval,
+    "collection.approve-source": _h_collection_approve_source,
+    "collection.collect": _h_collection_collect,
+    "collection.runs": _h_collection_runs,
+    "collection.run": _h_collection_run,
 }
 
 
@@ -980,6 +1150,8 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         command = "card." + args.card_cmd
     elif command == "pipeline":
         command = "pipeline." + args.pipeline_cmd
+    elif command == "collection":
+        command = "collection." + args.collection_cmd
     handler = _HANDLERS.get(command)
     if handler is None:
         raise _CliError("invalid_args", "invalid command arguments")
@@ -1137,6 +1309,68 @@ def _build_parser() -> argparse.ArgumentParser:
     p = pipeline_sub.add_parser("list", help="list pipeline run reports")
     p.add_argument("--source-id", "--source", dest="source_id", default=None)
     p.add_argument("--version-id", dest="version_id", default=None)
+
+    # Offline collection commands (proposals, rights approvals, collection).
+    collection = sub.add_parser("collection", help="offline collection commands")
+    collection_sub = collection.add_subparsers(
+        dest="collection_cmd", required=True, metavar="ACTION"
+    )
+    p = collection_sub.add_parser(
+        "discover", help="discover candidate proposals through Tavily search"
+    )
+    p.add_argument("--query", required=True, metavar="Q")
+    p.add_argument("--dry-run", action="store_true", help="preview without network or writes")
+    p.add_argument("--run-id", dest="run_id", default=None)
+    p.add_argument(
+        "--key", default=None, metavar="KEY", help="idempotency key (required unless --dry-run)"
+    )
+    p.add_argument("--config", default=None, metavar="PATH", help="collection config JSON path")
+    collection_sub.add_parser("proposals", help="list collection proposals")
+    p = collection_sub.add_parser("proposal", help="show one collection proposal")
+    p.add_argument("proposal_id")
+    p = collection_sub.add_parser("approval", help="show the approval of one proposal")
+    p.add_argument("proposal_id")
+    p = collection_sub.add_parser(
+        "approve-source", help="record an explicit rights approval for a proposal"
+    )
+    p.add_argument("proposal_id")
+    p.add_argument(
+        "--path",
+        required=True,
+        choices=(
+            "direct_origin_fetch",
+            "tavily_extract",
+            "manual_import",
+            "firecrawl_scrape",
+        ),
+    )
+    for flag, dest in (
+        ("--access", "access"),
+        ("--processing", "processing"),
+        ("--raw-retention", "raw_retention"),
+    ):
+        p.add_argument(
+            flag, dest=dest, required=True, choices=("allowed", "denied", "unknown")
+        )
+    p.add_argument("--rights-basis", dest="rights_basis", required=True, metavar="TEXT")
+    p.add_argument("--reviewer", required=True, metavar="TEXT")
+    p.add_argument("--run-id", dest="run_id", default=None)
+    p.add_argument("--key", required=True, metavar="KEY")
+    p = collection_sub.add_parser(
+        "collect", help="collect an approved source through its approved path"
+    )
+    p.add_argument("proposal_id")
+    p.add_argument("--input", dest="input", default=None, metavar="PATH")
+    p.add_argument("--dry-run", action="store_true", help="preview without network or writes")
+    p.add_argument("--run-id", dest="run_id", default=None)
+    p.add_argument(
+        "--key", default=None, metavar="KEY", help="idempotency key (required unless --dry-run)"
+    )
+    p.add_argument("--config", default=None, metavar="PATH", help="collection config JSON path")
+    p = collection_sub.add_parser("runs", help="list collection run reports")
+    p.add_argument("--proposal-id", dest="proposal_id", default=None)
+    p = collection_sub.add_parser("run", help="show one collection run report")
+    p.add_argument("run_id")
 
     # Approval commands.
     p = sub.add_parser("approve", help="approve an exact card revision")
