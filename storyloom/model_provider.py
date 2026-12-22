@@ -143,10 +143,31 @@ class OpenAIChatCompletionsTransport:
         except ImportError:
             from pipeline import template_text  # type: ignore
         stage_template = template_text(task)
-        stage_shape = (
-            'Return one strict JSON object containing only "candidates" and "warnings".'
-            if task == "extract" else 'Return one strict JSON object containing only "cards".'
-        )
+        types = "idea, character, relationship, plot, conflict, world, scene, dialogue, domain_knowledge, technique"
+        if task == "extract":
+            stage_shape = (
+                'Return exactly one strict JSON object shaped as {"candidates":[...],"warnings":[string,...]}. '
+                'Each candidate must have: type, summary, observed_facts, interpretation, uncertainties, potential_use, evidence. '
+                f'type must be exactly one lowercase English literal: {types}. '
+                'summary is a non-empty string; observed_facts is a non-empty string array; interpretation is a string or string array; '
+                'uncertainties is a required string array (it may be empty); potential_use is a non-empty string or non-empty string array. '
+                'evidence is a non-empty array; each item is {"anchor":"pXXXX"} or {"anchors":["pXXXX",...]}, optionally with quote. '
+                'Every anchor must be an exact real anchor from the request anchors/paragraphs, never invented. '
+                'A quote, if provided, must be an exact substring of its corresponding paragraph and at most 500 characters; omit quote if uncertain. '
+                'If no high-value candidate has verifiable evidence, return an empty candidates array. Return at most 5 candidates. '
+                'Do not include approval, approved, approver, or status=approved fields; do not include path, command, URL, or execution fields.'
+            )
+        else:
+            stage_shape = (
+                'Return exactly one strict JSON object shaped as {"cards":[...]}. Each card must have: type, title, mechanism, tags, conditions, use_cases, limits, uncertainties, evidence. '
+                f'type must be exactly one lowercase English literal from {types} and must equal the input candidate type. '
+                'title and mechanism are non-empty strings; tags, conditions, use_cases, limits, and uncertainties are required string arrays. '
+                'evidence is a non-empty array that inherits a valid anchor from the input candidate; each item is {"anchor":"pXXXX"} or {"anchors":["pXXXX",...]}, optionally with quote. '
+                'A quote, if provided, must be an exact substring of its corresponding paragraph and at most 500 characters; omit quote if uncertain. '
+                'original_example is optional, must be a string clearly labeled as fictional, and must not copy source text or an original work. '
+                'Do not include approval, approved, approver, or status fields except status="draft"; do not include path, URL, command, or execution fields. '
+                'Return at most 3 cards; if no card qualifies, return an empty cards array.'
+            )
         system = (
             stage_template + "\n\n"
             "Storyloom output contract. Prompt version: " + prompt_version + ".\n"

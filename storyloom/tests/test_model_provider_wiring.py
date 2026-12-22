@@ -168,6 +168,14 @@ class WiringTests(unittest.TestCase):
         self.assertIn(template_text("distill"), distill_system)
         self.assertIn("candidates array", extract_system)
         self.assertIn("cards array", distill_system)
+        for token in ("idea, character, relationship, plot, conflict, world, scene, dialogue, domain_knowledge, technique",
+                      "observed_facts", "potential_use", '"anchor":"pXXXX"', '"anchors":["pXXXX",...]',
+                      "at most 5 candidates", "500 characters", "never invented"):
+            self.assertIn(token, extract_system)
+        for token in ("title", "mechanism", "tags", "conditions", "use_cases", "limits", "uncertainties",
+                      "must equal the input candidate type", "at most 3 cards", "status=\"draft\""):
+            self.assertIn(token, distill_system)
+        self.assertIn("warnings", extract_system)
         for system in (extract_system, distill_system):
             self.assertIn("strict JSON object", system)
             self.assertIn("Do not include approval or approved fields", system)
