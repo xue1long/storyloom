@@ -3,6 +3,9 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 from pathlib import Path
 
 from storyloom.sqlite_source import InvalidInput, SCHEMA_VERSION, SchemaMismatch, SourceRepository
@@ -204,6 +207,57 @@ class CollectionIncrementalTests(unittest.TestCase):
         self.assertEqual("failed", wm["last_status"])
         self.assertIsNotNone(wm["last_success_at_ms"])
         self.assertIsNotNone(wm["last_content_sha256"])
+
+    def _approved_direct(self, pid):
+        self.proposal(pid, state=False)
+        service.approve_source(self.repo, pid, path="direct_origin_fetch", access="allowed", processing="allowed", raw_retention="allowed", rights_basis="offline permission", reviewer="test", idempotency_key="approve-"+pid)
+
+    def test_sync_cli_success_with_offline_adapter(self):
+        from storyloom.nml_cli import main
+        self._approved_direct("PROP-cli")
+        out = StringIO()
+        with patch.object(service, "direct_origin_fetch", lambda url, **kwargs: {"text": "body not to print"}), redirect_stdout(out):
+            rc = main(["--db", str(self.path), "collection", "sync", "--due-after-seconds", "0", "--max-items", "1", "--key", "cli-key"])
+        payload = json.loads(out.getvalue())
+        self.assertEqual(0, rc)
+        self.assertEqual(1, payload["result"]["succeeded"])
+        self.assertTrue(self.repo.list_collection_runs(proposal_id="PROP-cli"))
+        self.assertIsNotNone(self.repo.get_collection_watermark("PROP-cli"))
+        self.assertNotIn("body not to print", out.getvalue())
+        self.assertNotIn(str(self.tmp.name), out.getvalue())
+
+    def test_sync_partial_failure_records_each_result(self):
+        self._approved_direct("PROP-a")
+        self._approved_direct("PROP-b")
+        calls = []
+        def fake(url, **kwargs):
+            calls.append(url)
+            if len(calls) == 2: raise RuntimeError("403 body secret")
+            return {"text": "good body"}
+        with patch.object(service, "direct_origin_fetch", fake):
+            result = service.sync(self.repo, due_after_seconds=0, max_items=2, idempotency_key="partial-key")
+        self.assertEqual("partial", result["status"])
+        self.assertEqual((1, 1), (result["succeeded"], result["failed"]))
+        states = {pid: self.repo.get_collection_approval(pid)["state"] for pid in ("PROP-a", "PROP-b")}
+        self.assertEqual(1, list(states.values()).count("approved"))
+        self.assertEqual(1, list(states.values()).count("reapproval_required"))
+        self.assertEqual(2, sum(self.repo.get_collection_watermark(pid) is not None for pid in states))
+
+    def test_reapproval_then_retry_succeeds_with_new_revision(self):
+        self._approved_direct("PROP-retry")
+        def fail(url, **kwargs): raise RuntimeError("offline simulated failure")
+        with patch.object(service, "direct_origin_fetch", fail):
+            with self.assertRaises(service.CollectionError): service.collect(self.repo, "PROP-retry", idempotency_key="retry-fail")
+        old = self.repo.get_collection_approval("PROP-retry")
+        self.assertEqual("reapproval_required", old["state"])
+        service.approve_source(self.repo, "PROP-retry", path="direct_origin_fetch", access="allowed", processing="allowed", raw_retention="allowed", rights_basis="renewed permission", reviewer="test", idempotency_key="retry-approve")
+        with patch.object(service, "direct_origin_fetch", lambda url, **kwargs: {"text": "renewed text"}):
+            result = service.collect(self.repo, "PROP-retry", idempotency_key="retry-success")
+        current = self.repo.get_collection_approval("PROP-retry")
+        self.assertEqual(old["approval_revision"] + 1, current["approval_revision"])
+        self.assertEqual("approved", current["state"])
+        self.assertEqual("success", self.repo.get_collection_watermark("PROP-retry")["last_status"])
+        self.assertEqual(1, self.repo.db.execute("SELECT COUNT(*) FROM source_versions").fetchone()[0])
 
 
 if __name__ == "__main__": unittest.main()
