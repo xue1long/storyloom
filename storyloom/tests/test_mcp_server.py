@@ -1,7 +1,28 @@
 import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from storyloom.mcp_server import dispatch
 
 class MCPServerTests(unittest.TestCase):
+    def test_ping_and_initialized(self):
+        self.assertEqual({},dispatch({"jsonrpc":"2.0","id":8,"method":"ping"},"x")["result"])
+        self.assertIsNone(dispatch({"jsonrpc":"2.0","method":"notifications/initialized"},"x"))
+
+    def test_unknown_method_keeps_id(self):
+        r=dispatch({"jsonrpc":"2.0","id":"m","method":"nope"},"x")
+        self.assertEqual("m",r["id"]); self.assertEqual(-32601,r["error"]["code"])
+
+    def test_unknown_tool_keeps_id(self):
+        r=dispatch({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"other"}},"x")
+        self.assertEqual(4,r["id"]); self.assertEqual(-32602,r["error"]["code"])
+
+    def test_invalid_tool_arguments_rejected_with_id(self):
+        for args in ({"db_path":"secret"},{"limit":True},{"tags":[2]},{"query":2}):
+            r=dispatch({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_approved_cards","arguments":args}},"x")
+            self.assertEqual(5,r["id"]); self.assertEqual(-32602,r["error"]["code"])
+
+    def test_invalid_json_rpc_shape(self):
+        self.assertEqual(-32600,dispatch({},"x")["error"]["code"])
+
     def test_protocol_and_missing_db(self):
         with tempfile.TemporaryDirectory() as d:
             db=Path(d)/"missing.sqlite"
