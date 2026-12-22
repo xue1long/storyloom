@@ -1,7 +1,10 @@
-"""Provider-neutral model adapter. Transport is always explicitly injected."""
+"""Provider-neutral model adapter with a safe OpenAI-compatible transport."""
 from __future__ import annotations
 import hashlib, json, math, os, re, time
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -22,6 +25,9 @@ class ModelProviderConfig:
     max_input_chars: int = 100_000
     max_output_bytes: int = 1_000_000
     api_key_env: str = "STORYLOOM_MODEL_API_KEY"
+    protocol: str = "openai_chat_completions"
+    max_output_tokens: int = 4096
+    temperature: float = 0.2
     def __post_init__(self):
         if not isinstance(self.enabled, bool): raise ModelProviderError("invalid_input")
         for n, lo, hi in (("timeout_seconds", 0, 300), ("max_attempts", 1, 8), ("max_input_chars", 1, 10_000_000), ("max_output_bytes", 1, 20_000_000)):
@@ -29,13 +35,18 @@ class ModelProviderConfig:
             if isinstance(v, bool) or not isinstance(v, (int,float)) or not lo < v <= hi: raise ModelProviderError("invalid_input")
         if self.max_attempts != int(self.max_attempts) or self.max_input_chars != int(self.max_input_chars) or self.max_output_bytes != int(self.max_output_bytes): raise ModelProviderError("invalid_input")
         if not isinstance(self.api_key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env): raise ModelProviderError("invalid_input")
+        if self.protocol != "openai_chat_completions": raise ModelProviderError("invalid_config")
+        if isinstance(self.max_output_tokens, bool) or not isinstance(self.max_output_tokens, int) or not 1 <= self.max_output_tokens <= 200_000: raise ModelProviderError("invalid_config")
+        if isinstance(self.temperature, bool) or not isinstance(self.temperature, (int, float)) or not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2: raise ModelProviderError("invalid_config")
         if not isinstance(self.prompt_version, str) or not self.prompt_version.strip() or len(self.prompt_version)>128: raise ModelProviderError("invalid_input")
         if self.enabled:
             if any(not isinstance(getattr(self,n),str) or not getattr(self,n).strip() or len(getattr(self,n))>128 for n in ("provider","model")): raise ModelProviderError("invalid_input")
             if not isinstance(self.base_url,str): raise ModelProviderError("invalid_input")
-            try: p=urlsplit(self.base_url)
+            try: p=urlsplit(self.base_url); port=p.port
             except ValueError: raise ModelProviderError("invalid_input") from None
-            if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment: raise ModelProviderError("invalid_input")
+            if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment: raise ModelProviderError("invalid_config")
+            if port not in (None, 443): raise ModelProviderError("invalid_config")
+            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}",self.provider) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}",self.model): raise ModelProviderError("invalid_config")
 
 @dataclass(frozen=True)
 class EgressPermission:
@@ -48,6 +59,109 @@ DataEgressPolicy=EgressPermission
 @dataclass(frozen=True)
 class ModelCallRecord:
     task: str; provider: str; model: str; prompt_version: str; input_sha256: str; output_sha256: str; attempts: int; duration_ms: int; usage: Any=None
+
+    def __repr__(self):
+        return (f"ModelCallRecord(task={self.task!r}, provider={self.provider!r}, model={self.model!r}, "
+                f"prompt_version={self.prompt_version!r}, input_sha256={self.input_sha256!r}, "
+                f"output_sha256={self.output_sha256!r}, attempts={self.attempts!r}, "
+                f"duration_ms={self.duration_ms!r}, usage={self.usage!r})")
+
+
+class ProviderRuntimeConfig:
+    """Non-dataclass runtime wrapper; the credential is never part of config serialization."""
+    __slots__ = ("_config", "_key")
+    def __init__(self, config, key):
+        self._config = config
+        self._key = key
+    def __getattr__(self, name):
+        if name == "api_key": return self._key
+        return getattr(self._config, name)
+    def __repr__(self):
+        return f"ProviderRuntimeConfig(provider={self.provider!r}, model={self.model!r}, protocol={self.protocol!r})"
+
+
+_PLACEHOLDER_RE = re.compile(r"(?i)(?:^\s*$|FILL_|PLACEHOLDER|CHANGE_ME|YOUR[_ -])")
+
+def _configured(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not _PLACEHOLDER_RE.search(value)
+
+def load_provider_config_file(path):
+    """Load only an explicitly named local config, never echoing its path or contents."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        raise ModelProviderError("invalid_config") from None
+    if not isinstance(raw, dict): raise ModelProviderError("invalid_config")
+    required = ("provider", "protocol", "base_url", "model", "prompt_version", "reviewer", "raw_retention")
+    if any(not _configured(raw.get(k)) for k in required): raise ModelProviderError("invalid_config")
+    egress = raw.get("data_egress")
+    if not isinstance(egress, dict): raise ModelProviderError("permission_denied")
+    for name in ("access", "processing", "transfer_to_provider"):
+        if not _configured(egress.get(name)): raise ModelProviderError("permission_denied")
+    if egress.get("transfer_to_provider") != "allowed" or not _configured(egress.get("rights_basis")) or raw.get("raw_retention") not in ("allowed", "denied"):
+        raise ModelProviderError("permission_denied")
+    if raw.get("protocol") != "openai_chat_completions": raise ModelProviderError("invalid_config")
+    # Validate all non-secret fields before resolving or retaining a key.
+    if not _configured(raw.get("api_key_env", "STORYLOOM_MODEL_API_KEY")):
+        raise ModelProviderError("invalid_config")
+    try:
+        cfg = ModelProviderConfig(enabled=True, provider=raw["provider"], protocol=raw["protocol"], base_url=raw["base_url"], model=raw["model"], prompt_version=raw["prompt_version"], timeout_seconds=raw.get("timeout_seconds",30), max_attempts=raw.get("max_attempts",3), max_input_chars=raw.get("max_input_chars",100000), max_output_bytes=raw.get("max_output_bytes",1000000), max_output_tokens=raw.get("max_output_tokens",4096), temperature=raw.get("temperature",0.2), api_key_env=raw.get("api_key_env","STORYLOOM_MODEL_API_KEY"))
+    except ModelProviderError as exc:
+        raise ModelProviderError("invalid_config") from None
+    permission = EgressPermission(egress.get("access"), egress.get("processing"), egress.get("transfer_to_provider"), egress.get("rights_basis"), cfg.provider, cfg.model)
+    if not permission.allows(cfg): raise ModelProviderError("permission_denied")
+    key = raw.get("api_key")
+    if not _configured(key):
+        key = os.environ.get(cfg.api_key_env, "")
+    if not _configured(key): raise ModelProviderError("missing_api_key")
+    # Keep the credential outside dataclass/asdict and all reportable config fields.
+    return ProviderRuntimeConfig(cfg, key), permission
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ModelProviderError("redirect_rejected")
+
+class OpenAIChatCompletionsTransport:
+    """Bounded HTTPS urllib transport; tests should inject a fake opener/transport."""
+    def __init__(self, *, opener=None):
+        self.opener = opener or build_opener(_NoRedirect())
+
+    def __call__(self, *, task, payload, api_key, base_url, model, prompt_version, timeout, max_output_bytes=1_000_000, max_output_tokens=4096, temperature=0.2):
+        system = ("Storyloom " + task + " contract. Prompt version: " + prompt_version + ". "
+                  "Return only a JSON object; generate candidates or draft cards and never approve.")
+        body = json.dumps({"model": model, "messages": [{"role":"system","content":system},{"role":"user","content":json.dumps(payload,ensure_ascii=False,separators=(",",":"))}], "temperature":temperature,"max_tokens":max_output_tokens},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
+        req = Request(base_url.rstrip("/") + "/chat/completions", data=body, method="POST", headers={"Authorization":"Bearer " + api_key,"Content-Type":"application/json"})
+        try:
+            with self.opener.open(req, timeout=timeout) as response:
+                status = getattr(response,"status",200)
+                if status < 200 or status >= 300: raise _HttpStatus(status)
+                raw = response.read(max_output_bytes + 1)
+        except HTTPError as exc:
+            raise _HttpStatus(exc.code) from None
+        except ModelProviderError: raise
+        except TimeoutError: raise
+        except Exception as exc:
+            status = getattr(exc,"status_code",None)
+            if isinstance(status,int): raise _HttpStatus(status) from None
+            raise ModelProviderError("network_error") from None
+        if len(raw) > max_output_bytes: raise ModelProviderError("output_too_large")
+        try: envelope = json.loads(raw)
+        except Exception: raise ModelProviderError("invalid_output") from None
+        try: content = envelope["choices"][0]["message"]["content"]
+        except Exception: raise ModelProviderError("invalid_output") from None
+        if not isinstance(content,str) or not content.strip(): raise ModelProviderError("invalid_output")
+        stripped = content.strip()
+        if stripped.startswith("```json") and stripped.endswith("```"): stripped = stripped[7:-3].strip()
+        try: value = json.loads(stripped)
+        except Exception: raise ModelProviderError("invalid_output") from None
+        if not isinstance(value,dict): raise ModelProviderError("invalid_output")
+        usage = envelope.get("usage")
+        if not isinstance(usage,dict): usage = None
+        return {**value, "usage": usage}
+
+class _HttpStatus(Exception):
+    def __init__(self,status): self.status_code=status
 
 def _bytes(v):
     try: return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
@@ -83,13 +197,13 @@ class ModelProvider:
                 v=budget[k]
                 if isinstance(v,bool) or not isinstance(v,int) or v<1: raise ModelProviderError("invalid_input")
             if budget.get("max_input_chars",c.max_input_chars)<chars or self._calls>=budget.get("max_calls",10**9): raise ModelProviderError("budget_exhausted")
-        key=os.environ.get(c.api_key_env)
+        key=getattr(c, "api_key", "") or os.environ.get(c.api_key_env)
         if not key: raise ModelProviderError("missing_api_key")
-        if self.transport is None: raise ModelProviderError("network_error")
+        transport=self.transport or OpenAIChatCompletionsTransport()
         self._calls+=1; started=time.monotonic(); last="network_error"
         for attempt in range(1,c.max_attempts+1):
             try:
-                result=self.transport(task=task,payload=payload,api_key=key,base_url=c.base_url,model=c.model,prompt_version=c.prompt_version,timeout=c.timeout_seconds)
+                result=transport(task=task,payload=payload,api_key=key,base_url=c.base_url,model=c.model,prompt_version=c.prompt_version,timeout=c.timeout_seconds,max_output_bytes=c.max_output_bytes,max_output_tokens=c.max_output_tokens,temperature=c.temperature)
                 if isinstance(result,(str,bytes)):
                     rb=result.encode("utf-8") if isinstance(result,str) else result
                     if len(rb)>c.max_output_bytes: raise ModelProviderError("output_too_large")
@@ -99,10 +213,15 @@ class ModelProvider:
                 if len(ob)>c.max_output_bytes: raise ModelProviderError("output_too_large")
                 out=validate_model_output(task,result)
                 usage=result.get("usage")
-                if not isinstance(usage,(int,float)) or isinstance(usage,bool) or not math.isfinite(usage): usage=None
+                if isinstance(usage,dict):
+                    usage={k:v for k,v in usage.items() if isinstance(k,str) and isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)} or None
+                elif not isinstance(usage,(int,float)) or isinstance(usage,bool) or not math.isfinite(usage): usage=None
                 self.records.append(ModelCallRecord(task,c.provider,c.model,c.prompt_version,"sha256:"+hashlib.sha256(raw).hexdigest(),"sha256:"+hashlib.sha256(ob).hexdigest(),attempt,int((time.monotonic()-started)*1000),usage))
-                return out
-            except ModelProviderError: raise
+                return {k:v for k,v in out.items() if k != "usage"}
+            except ModelProviderError as exc:
+                if exc.reason in ("output_too_large", "invalid_output", "redirect_rejected"): raise
+                last=exc.reason
+                if last not in ("timeout", "network_error") and not last.startswith("http_status=429") and not re.fullmatch(r"http_status=5\d\d",last): raise
             except TimeoutError: last="timeout"
             except Exception as exc:
                 status=getattr(exc,"status_code",None)

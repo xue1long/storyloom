@@ -484,6 +484,48 @@ class OfflineFixtureDistillProvider:
         return {"cards": resolved}
 
 
+class ModelStageProvider:
+    """Adapter from the secure ModelProvider call API to one pipeline stage."""
+    offline = False
+
+    def __init__(self, runtime_config: Any, permission: Any, stage: str, *, transport=None, model_provider=None):
+        try:
+            from .model_provider import ModelProvider
+        except ImportError:
+            from model_provider import ModelProvider  # type: ignore
+        if stage not in ("extract", "distill"):
+            raise InvalidInput()
+        self.stage = stage
+        self.provider_type = "openai-compatible"
+        self.model = runtime_config.model
+        self.template_id = stage
+        self.template_sha256 = template_sha256(stage)
+        # Hash only non-secret runtime settings. The API key and config path never enter this value.
+        self.config_sha256 = _sha256(_canonical({
+            "provider": runtime_config.provider, "protocol": runtime_config.protocol,
+            "model": runtime_config.model, "prompt_version": runtime_config.prompt_version,
+            "base_url": runtime_config.base_url, "timeout_seconds": runtime_config.timeout_seconds,
+            "max_attempts": runtime_config.max_attempts, "max_input_chars": runtime_config.max_input_chars,
+            "max_output_bytes": runtime_config.max_output_bytes, "max_output_tokens": runtime_config.max_output_tokens,
+            "temperature": runtime_config.temperature, "template_sha256": self.template_sha256,
+        }))
+        self._provider = model_provider or ModelProvider(runtime_config, transport)
+        self._permission = permission
+
+    def _call(self, request):
+        try:
+            return self._provider.call(self.stage, request, self._permission,
+                                       {"max_calls": 10_000, "max_input_chars": self._provider.config.max_input_chars})
+        except Exception:
+            raise PipelineProviderError("provider_error") from None
+
+    def extract(self, request):
+        return self._call(request)
+
+    def distill(self, request):
+        return self._call(request)
+
+
 def _provider_method(provider: Any, stage: str):
     method = getattr(provider, stage, None)
     if callable(method):
@@ -701,9 +743,10 @@ def _report_header(*, run_id: str, source_id: str, version_id: str, extract_info
         "run_id": run_id,
         "source_id": source_id,
         "version_id": version_id,
-        "offline_only": True,
-        "real_model": False,
-        "mode": PROVIDER_OFFLINE if offline else "offline-only",
+        "offline_only": offline,
+        "real_model": not offline,
+        "mode": PROVIDER_OFFLINE if offline else "provider",
+        "model": extract_info.get("model") if extract_info.get("model") == distill_info.get("model") else None,
         "provider_type": (
             PROVIDER_OFFLINE
             if extract_info.get("provider_type") == distill_info.get("provider_type") == PROVIDER_OFFLINE
@@ -966,7 +1009,7 @@ def run_pipeline(
         _canonical(
             {
                 "schema": "nml-pipeline-config/v1",
-                "offline_only": True,
+                "offline_only": bool(extract_info.get("offline")) and bool(distill_info.get("offline")),
                 "auto_approve": False,
                 "extract": {
                     "provider_type": extract_info["provider_type"],

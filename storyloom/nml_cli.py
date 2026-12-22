@@ -85,6 +85,9 @@ _SAFE_MESSAGES = {
     "backup_failed": "backup operation failed",
     "pipeline_blocked": "pipeline run is blocked",
     "pipeline_failed": "pipeline run failed",
+    "missing_api_key": "provider configuration is incomplete",
+    "permission_denied": "provider transfer is not authorized",
+    "invalid_config": "provider configuration is invalid",
     "internal_error": "unexpected internal error",
 }
 _BLOCKED_CODES = {
@@ -760,22 +763,35 @@ def _h_pipeline_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     dry_run = bool(args.dry_run)
     if not dry_run and not args.key:
         raise _CliError("invalid_args", "idempotency key is required")
-    if args.extract_file == "-" and args.distill_file == "-":
+    if args.provider_config and (args.extract_file is not None or args.distill_file is not None):
+        raise _CliError("invalid_args", "invalid command arguments")
+    if not args.provider_config and args.extract_file == "-" and args.distill_file == "-":
         raise _CliError("invalid_input", "only one input may be read from stdin")
-    # Validate both fixture inputs before opening the database: invalid input
-    # must never create a database or write partial state.
-    extract_fixture = _read_json_object(args.extract_file)
-    distill_fixture = _read_json_object(args.distill_file)
     module = _load_optional("pipeline")
     run_pipeline = getattr(module, "run_pipeline", None)
     if not callable(run_pipeline):
         raise _CliError("unsupported", "pipeline execution is not supported")
-    extract_provider = _build_fixture_provider(
-        module, "OfflineFixtureExtractProvider", extract_fixture
-    )
-    distill_provider = _build_fixture_provider(
-        module, "OfflineFixtureDistillProvider", distill_fixture
-    )
+    if args.provider_config:
+        try:
+            from .model_provider import load_provider_config_file, ModelProviderError, ModelProvider
+            config, permission = load_provider_config_file(args.provider_config)
+            shared_provider = ModelProvider(config)
+            extract_provider = module.ModelStageProvider(config, permission, "extract", model_provider=shared_provider)
+            distill_provider = module.ModelStageProvider(config, permission, "distill", model_provider=shared_provider)
+        except ModelProviderError as exc:
+            reason = exc.reason if exc.reason in ("invalid_config", "missing_api_key", "permission_denied") else "invalid_config"
+            raise _CliError(reason, _SAFE_MESSAGES[reason]) from None
+        except Exception:
+            raise _CliError("invalid_config", _SAFE_MESSAGES["invalid_config"]) from None
+    else:
+        if not args.extract_file or not args.distill_file:
+            raise _CliError("invalid_args", "invalid command arguments")
+        # Validate both fixture inputs before opening the database: invalid input
+        # must never create a database or write partial state.
+        extract_fixture = _read_json_object(args.extract_file)
+        distill_fixture = _read_json_object(args.distill_file)
+        extract_provider = _build_fixture_provider(module, "OfflineFixtureExtractProvider", extract_fixture)
+        distill_provider = _build_fixture_provider(module, "OfflineFixtureDistillProvider", distill_fixture)
     # Dry runs are read-only: never initialize or create a database.
     with _repo(args.db, initialize=not dry_run) as repository:
         out = run_pipeline(
@@ -1360,8 +1376,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--source-id", "--source", dest="source_id", required=True)
     p.add_argument("--version-id", dest="version_id", required=True)
-    p.add_argument("--extract-file", required=True, metavar="PATH|-")
-    p.add_argument("--distill-file", required=True, metavar="PATH|-")
+    p.add_argument("--extract-file", required=False, default=None, metavar="PATH|-")
+    p.add_argument("--distill-file", required=False, default=None, metavar="PATH|-")
+    p.add_argument("--provider-config", default=None, metavar="PATH", help="explicit provider JSON config")
     p.add_argument("--run-id", dest="run_id", default=None)
     p.add_argument("--dry-run", action="store_true", help="preview without writing")
     p.add_argument(
