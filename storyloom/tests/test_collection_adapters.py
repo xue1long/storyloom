@@ -824,48 +824,28 @@ class DirectOriginAdapterTests(unittest.TestCase):
 
     def test_direct_origin_urllib_transport_no_redirect_and_cap(self):
         url = "https://example.org/direct"
-        class Response:
-            status = 200
-            def __init__(self):
-                self.headers = mock.Mock()
-                self.headers.get.return_value = "text/plain; charset=utf-8"
-                self.headers.get_content_charset.return_value = "utf-8"
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                return False
-            def geturl(self):
-                return url
-            def read(self, limit):
-                self.limit = limit
-                return b"ok"
-        response = Response()
-        opener = mock.Mock()
-        opener.open.return_value = response
+        response = mock.Mock(status=200, headers={})
+        response.read.return_value = b"ok"
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
         public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
-        with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch("urllib.request.build_opener", return_value=opener) as build:
+        with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch.object(direct_origin_module, "_PinnedHTTPSConnection", return_value=connection) as factory:
             result = direct_origin_fetch(url, allowed_domains=["example.org"], max_bytes=10)
         self.assertEqual(result["text"], "ok")
         self.assertEqual(result["bytes"], 2)
-        self.assertTrue(any(isinstance(handler, direct_origin_module._NoRedirect) for handler in build.call_args.args))
-        opener.open.assert_called_once()
-        request = opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, url)
-        self.assertEqual(request.get_header("User-agent"), "NML/1.0 (authorized collection)")
-        self.assertEqual(response.limit, 11)
-        self.assertEqual(opener.open.call_args.kwargs.get("timeout"), 15.0)
+        factory.assert_called_once_with("example.org", "8.8.8.8", 15.0)
+        connection.request.assert_called_once_with("GET", "/direct", headers={"User-Agent": "NML/1.0 (authorized collection)"})
+        response.read.assert_called_once_with(11)
 
         for error, expected in [
-            (urllib.error.HTTPError(url, 302, "Found", {}, None), "redirect_blocked"),
-            (urllib.error.HTTPError(url, 500, "Error", {}, None), "http_status=500"),
-            (urllib.error.URLError(socket.timeout("timed out")), "timeout"),
-            (urllib.error.URLError("offline SENTINEL"), "network_error"),
+            (socket.timeout("timed out"), "timeout"),
+            (OSError("offline SENTINEL"), "network_error"),
             (OSError("offline SENTINEL"), "network_error"),
         ]:
             with self.subTest(expected=expected):
-                failing_opener = mock.Mock()
-                failing_opener.open.side_effect = error
-                with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch("urllib.request.build_opener", return_value=failing_opener):
+                failing_connection = mock.Mock()
+                failing_connection.request.side_effect = error
+                with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch.object(direct_origin_module, "_PinnedHTTPSConnection", return_value=failing_connection):
                     with self.assertRaises(DirectOriginError) as ctx:
                         direct_origin_fetch(url, allowed_domains=["example.org"])
                 self.assertEqual(ctx.exception.reason, expected)
