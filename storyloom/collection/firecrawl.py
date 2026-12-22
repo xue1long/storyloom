@@ -352,7 +352,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def firecrawl_http_transport(endpoint: str, body: bytes, timeout: float, max_bytes: int) -> tuple[int, bytes]:
     req = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    opener = urllib.request.build_opener(_NoRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as response:
             status = getattr(response, "status", 200)
@@ -371,6 +371,8 @@ def firecrawl_http_transport(endpoint: str, body: bytes, timeout: float, max_byt
         raise FirecrawlError("network_error") from None
     except (socket.timeout, TimeoutError):
         raise TimeoutError("firecrawl request timed out") from None
+    except Exception:
+        raise FirecrawlError("network_error") from None
 
 
 def firecrawl_fetch(approved_url: str, budget: dict[str, Any] | None, config: dict[str, Any], *, transport: Any = None) -> dict[str, Any]:

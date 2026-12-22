@@ -11,9 +11,9 @@ import json
 import re
 import socket
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.error
 from typing import Any
 
 TAVILY_API_BASE = "https://api.tavily.com/"
@@ -27,6 +27,11 @@ class TavilyError(ValueError):
     def __init__(self, reason: str, message: str | None = None):
         self.reason = reason
         super().__init__(message or reason)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def default_tavily_config() -> dict[str, Any]:
@@ -110,14 +115,22 @@ def proposal_id_for_url(url: str) -> str:
 
 
 def _default_tavily_transport(endpoint: str, payload: dict[str, Any], timeout: float) -> Any:
+    if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", endpoint):
+        raise TavilyError("api_error")
     req = urllib.request.Request(
         TAVILY_API_BASE + endpoint,
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw = response.read(TAVILY_MAX_RESPONSE_BYTES)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            raw = response.read(TAVILY_MAX_RESPONSE_BYTES + 1)
+    except Exception:
+        raise TavilyError("network_error") from None
+    if len(raw) > TAVILY_MAX_RESPONSE_BYTES:
+        raise TavilyError("content_too_large")
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):

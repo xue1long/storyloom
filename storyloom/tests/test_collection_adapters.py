@@ -602,7 +602,7 @@ class FirecrawlAdapterTests(unittest.TestCase):
         with mock.patch("urllib.request.build_opener", return_value=opener) as build:
             status, raw = firecrawl_http_transport(endpoint, b"{}", 3.0, 10)
         self.assertEqual((status, raw), (200, b"ok"))
-        self.assertIsInstance(build.call_args.args[0], firecrawl_module._NoRedirect)
+        self.assertTrue(any(isinstance(handler, firecrawl_module._NoRedirect) for handler in build.call_args.args))
         response.read.assert_called_once_with(11)
         request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, endpoint)
@@ -842,11 +842,12 @@ class DirectOriginAdapterTests(unittest.TestCase):
         response = Response()
         opener = mock.Mock()
         opener.open.return_value = response
-        with mock.patch("urllib.request.build_opener", return_value=opener) as build:
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+        with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch("urllib.request.build_opener", return_value=opener) as build:
             result = direct_origin_fetch(url, allowed_domains=["example.org"], max_bytes=10)
         self.assertEqual(result["text"], "ok")
         self.assertEqual(result["bytes"], 2)
-        self.assertIsInstance(build.call_args.args[0], direct_origin_module._NoRedirect)
+        self.assertTrue(any(isinstance(handler, direct_origin_module._NoRedirect) for handler in build.call_args.args))
         opener.open.assert_called_once()
         request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, url)
@@ -864,7 +865,7 @@ class DirectOriginAdapterTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 failing_opener = mock.Mock()
                 failing_opener.open.side_effect = error
-                with mock.patch("urllib.request.build_opener", return_value=failing_opener):
+                with mock.patch.object(direct_origin_module.socket, "getaddrinfo", return_value=public_dns), mock.patch("urllib.request.build_opener", return_value=failing_opener):
                     with self.assertRaises(DirectOriginError) as ctx:
                         direct_origin_fetch(url, allowed_domains=["example.org"])
                 self.assertEqual(ctx.exception.reason, expected)
