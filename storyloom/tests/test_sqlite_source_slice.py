@@ -61,6 +61,90 @@ class SourceSliceTests(unittest.TestCase):
     def register(self):
         return self.r.register("src-1", "Source", idempotency_key="reg-1")
 
+    def make_v5_legacy_db(self, path: Path, *, weaken_trigger: bool = False) -> None:
+        legacy = SourceRepository(path)
+        legacy.register("legacy-src", "Synthetic legacy source", idempotency_key="legacy-register")
+        legacy.grant("legacy-src", "local", idempotency_key="legacy-grant")
+        legacy.close()
+        db = sqlite3.connect(path)
+        try:
+            db.execute("DROP TABLE collection_watermarks")
+            db.execute("DROP TABLE collection_sync_locks")
+            db.execute("UPDATE schema_meta SET schema_version=5 WHERE singleton=1")
+            if weaken_trigger:
+                db.execute("DROP TRIGGER events_no_update")
+            db.commit()
+        finally:
+            db.close()
+
+    def test_readonly_legacy_preflight_then_v5_write_upgrade(self):
+        path = Path(self.tmp.name) / "legacy-v5.sqlite3"
+        self.make_v5_legacy_db(path)
+
+        # Default read-only opens stay fail-closed; only the source preflight
+        # classmethod opts into this validated, read-only legacy check.
+        with self.assertRaises(SchemaMismatch):
+            SourceRepository(path, initialize=False)
+        result = SourceRepository.preflight_source_ingest(path, "legacy-src", actor="local")
+        self.assertEqual("legacy-src", result["source_id"])
+        self.assertTrue(result["granted"])
+        check = sqlite3.connect(path)
+        try:
+            self.assertEqual(5, check.execute(
+                "SELECT schema_version FROM schema_meta WHERE singleton=1"
+            ).fetchone()[0])
+        finally:
+            check.close()
+
+        writable = SourceRepository(path)
+        try:
+            ingested = writable.ingest_text(
+                "legacy-src", "v1", "Synthetic v5 upgrade body.",
+                idempotency_key="legacy-ingest",
+            )
+            self.assertEqual(1, ingested["version_order"])
+            self.assertEqual(SCHEMA_VERSION, writable.status()["schema_version"])
+            self.assertTrue(writable.doctor()["ok"])
+        finally:
+            writable.close()
+
+    def test_readonly_legacy_preflight_supports_v4_without_upgrade(self):
+        path = Path(self.tmp.name) / "legacy-v4.sqlite3"
+        self.make_v5_legacy_db(path)
+        check = sqlite3.connect(path)
+        try:
+            check.execute("UPDATE schema_meta SET schema_version=4 WHERE singleton=1")
+            check.commit()
+        finally:
+            check.close()
+        with self.assertRaises(SchemaMismatch):
+            SourceRepository(path, initialize=False)
+        result = SourceRepository.preflight_source_ingest(path, "legacy-src", actor="local")
+        self.assertEqual("legacy-src", result["source_id"])
+        check = sqlite3.connect(path)
+        try:
+            self.assertEqual(4, check.execute(
+                "SELECT schema_version FROM schema_meta WHERE singleton=1"
+            ).fetchone()[0])
+        finally:
+            check.close()
+
+    def test_legacy_source_preflight_rejects_weakened_trigger(self):
+        path = Path(self.tmp.name) / "legacy-v5-weakened.sqlite3"
+        self.make_v5_legacy_db(path, weaken_trigger=True)
+        with self.assertRaises(SchemaMismatch):
+            SourceRepository.preflight_source_ingest(path, "legacy-src", actor="local")
+        check = sqlite3.connect(path)
+        try:
+            self.assertEqual(5, check.execute(
+                "SELECT schema_version FROM schema_meta WHERE singleton=1"
+            ).fetchone()[0])
+            self.assertIsNone(check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collection_sync_locks'"
+            ).fetchone())
+        finally:
+            check.close()
+
     def test_register_grant_version_restart_and_revoke(self):
         self.register()
         self.r.grant("src-1", "local", idempotency_key="g1")

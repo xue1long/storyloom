@@ -804,7 +804,13 @@ def _search_text(content: dict[str, Any]) -> str:
 class SourceRepository:
     """Single write gate; every mutation is one BEGIN IMMEDIATE transaction."""
 
-    def __init__(self, db_path: str | Path, *, initialize: bool = True):
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        initialize: bool = True,
+        _allow_legacy_source_preflight: bool = False,
+    ):
         self.path = Path(db_path)
         self._tx_depth = 0
         self._savepoint_seq = 0
@@ -844,6 +850,17 @@ class SourceRepository:
                     if initialize:
                         self.db.execute("PRAGMA journal_mode=WAL")
                         self.db.execute("PRAGMA synchronous=FULL")
+                elif (
+                    row[0] in (_UPGRADABLE_SCHEMA_VERSION, 5)
+                    and not initialize
+                    and _allow_legacy_source_preflight
+                ):
+                    # The source-ingest CLI needs a read-only rights check
+                    # before it opens local input. Keep this opt-in path
+                    # narrow: validate only the exact legacy source/grant
+                    # contract and immutable-write protection triggers.
+                    self._validate_legacy_source_preflight_schema()
+                    self._validate_required_triggers(_REQUIRED_TRIGGERS_V4)
                 elif row[0] in (_UPGRADABLE_SCHEMA_VERSION, 5) and initialize:
                     # v4 -> v5: validate the v4 protection triggers first,
                     # then create the collection tables and bump the version
@@ -939,6 +956,19 @@ class SourceRepository:
             except sqlite3.Error:
                 raise SchemaMismatch() from None
             if actual_cols != _REQUIRED_TABLE_COLUMNS[table]:
+                raise SchemaMismatch()
+
+    def _validate_legacy_source_preflight_schema(self) -> None:
+        """Validate only exact core columns needed for legacy source checks."""
+        for table in ("schema_meta", "sources", "source_grants"):
+            expected = _REQUIRED_TABLE_COLUMNS[table]
+            try:
+                actual = [
+                    row[1] for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()
+                ]
+            except sqlite3.Error:
+                raise SchemaMismatch() from None
+            if actual != expected:
                 raise SchemaMismatch()
 
     def _upgrade_v4_to_v5(self) -> None:
@@ -1270,11 +1300,56 @@ class SourceRepository:
 
     def _evidence_version_row(self, sid: str, vid: str):
         return self.db.execute(
-            "SELECT v.source_id,v.version_id,v.content_sha256,s.lifecycle "
+            "SELECT v.source_id,v.version_id,v.content_sha256,v.version_order,"
+            "(SELECT MAX(latest.version_order) FROM source_versions latest "
+            " WHERE latest.source_id=v.source_id) AS latest_version_order,s.lifecycle "
             "FROM source_versions v JOIN sources s ON s.source_id=v.source_id "
             "WHERE v.source_id=? AND v.version_id=?",
             (sid, vid),
         ).fetchone()
+
+    def _active_card_ids_for_source(
+        self, source_id: str, *, older_than_version_order: int | None = None
+    ) -> list[str]:
+        """List active current cards linked to a source through normalized refs.
+
+        Candidate source/version and candidate_evidence are the authoritative
+        source relationships. This includes pending and approved cards while
+        excluding archived cards and unrelated sources.
+        """
+        sid = self._id(source_id)
+        base = (
+            "SELECT DISTINCT c.card_id "
+            "FROM material_cards c "
+            "JOIN card_revisions r ON r.card_id=c.card_id AND r.revision=c.current_revision "
+            "JOIN candidates cand ON cand.candidate_id=r.candidate_id "
+            "WHERE c.lifecycle='active' AND ("
+        )
+        if older_than_version_order is None:
+            rows = self.db.execute(
+                base
+                + "cand.source_id=? OR EXISTS ("
+                "SELECT 1 FROM candidate_evidence ce "
+                "WHERE ce.candidate_id=cand.candidate_id AND ce.source_id=?)) "
+                "ORDER BY c.card_id",
+                (sid, sid),
+            ).fetchall()
+        else:
+            if not _is_int(older_than_version_order) or older_than_version_order < 1:
+                raise InvalidInput()
+            rows = self.db.execute(
+                base
+                + "(cand.source_id=? AND EXISTS ("
+                "SELECT 1 FROM source_versions cv "
+                "WHERE cv.source_id=cand.source_id AND cv.version_id=cand.version_id "
+                "AND cv.version_order<?)) OR EXISTS ("
+                "SELECT 1 FROM candidate_evidence ce "
+                "JOIN source_versions ev ON ev.source_id=ce.source_id AND ev.version_id=ce.version_id "
+                "WHERE ce.candidate_id=cand.candidate_id AND ce.source_id=? AND ev.version_order<?)) "
+                "ORDER BY c.card_id",
+                (sid, older_than_version_order, sid, older_than_version_order),
+            ).fetchall()
+        return [row["card_id"] for row in rows]
 
     def _ingested_version_state(self, sid: str, vid: str, version_sha: Any) -> dict[str, Any] | None:
         """Verify an ingested source version end to end (fail-closed).
@@ -1676,11 +1751,15 @@ class SourceRepository:
         if source is None:
             raise InvariantViolation()
         version = self.db.execute(
-            "SELECT 1 FROM source_versions WHERE source_id=? AND version_id=?",
+            "SELECT version_order,(SELECT MAX(latest.version_order) "
+            "FROM source_versions latest WHERE latest.source_id=source_versions.source_id) "
+            "AS latest_version_order FROM source_versions "
+            "WHERE source_id=? AND version_id=?",
             (candidate_row["source_id"], candidate_row["version_id"]),
         ).fetchone()
         if version is None:
             raise InvariantViolation()
+        version_stale = version["version_order"] < version["latest_version_order"]
         reason: str | None = None
         if source["lifecycle"] != "active":
             reason = "source_inactive"
@@ -1690,6 +1769,28 @@ class SourceRepository:
         ).fetchone()
         if grant is None or grant["granted"] != 1:
             return "authorization_invalid"
+        candidate_evidence = self.db.execute(
+            "SELECT source_id,version_id FROM candidate_evidence "
+            "WHERE candidate_id=? ORDER BY evidence_no",
+            (candidate_row["candidate_id"],),
+        ).fetchall()
+        for item in candidate_evidence:
+            row = self._evidence_version_row(item["source_id"], item["version_id"])
+            if row is None:
+                raise InvariantViolation()
+            self._ingested_version_state(
+                item["source_id"], item["version_id"], row["content_sha256"]
+            )
+            if row["version_order"] < row["latest_version_order"]:
+                version_stale = True
+            if row["lifecycle"] != "active":
+                reason = reason or "source_inactive"
+            evidence_grant = self.db.execute(
+                "SELECT granted FROM source_grants WHERE source_id=? AND principal=?",
+                (item["source_id"], actor),
+            ).fetchone()
+            if evidence_grant is None or evidence_grant["granted"] != 1:
+                return "authorization_invalid"
         seen: set[tuple[str, str]] = set()
         for item in content.get("evidence", []):
             sid = item["source_id"]
@@ -1702,6 +1803,8 @@ class SourceRepository:
             if row is None:
                 raise InvariantViolation()
             self._ingested_version_state(sid, vid, row["content_sha256"])
+            if row["version_order"] < row["latest_version_order"]:
+                version_stale = True
             if row["lifecycle"] != "active":
                 reason = reason or "source_inactive"
             ev_grant = self.db.execute(
@@ -1710,7 +1813,7 @@ class SourceRepository:
             ).fetchone()
             if ev_grant is None or ev_grant["granted"] != 1:
                 return "authorization_invalid"
-        return reason
+        return reason or ("source_version_stale" if version_stale else None)
 
     def _card_payload(self, card_id: str, *, actor: str = "local", include_eligibility: bool = True) -> dict[str, Any]:
         card = self.db.execute(
@@ -1985,6 +2088,47 @@ class SourceRepository:
         return out
 
     # -------------------------------------------------------------- source API
+    @classmethod
+    def preflight_source_ingest(
+        cls, db_path: str | Path, source_id: str, *, actor: str = "local"
+    ) -> dict[str, Any]:
+        """Read-only source/lifecycle/grant check, including validated v4/v5.
+
+        Legacy schema access is opt-in and stays inside this method. It reads
+        only source metadata and the actor grant; it never opens a write
+        connection, upgrades a schema, reads source content, or returns a
+        repository handle. The ingest transaction must still recheck authority.
+        """
+        repository = cls(
+            db_path,
+            initialize=False,
+            _allow_legacy_source_preflight=True,
+        )
+        try:
+            sid, principal = repository._id(source_id), repository._id(actor)
+            source = repository.db.execute(
+                "SELECT title,lifecycle FROM sources WHERE source_id=?", (sid,)
+            ).fetchone()
+            if source is None:
+                raise NotFound()
+            if source["lifecycle"] != "active":
+                raise Conflict()
+            grant = repository.db.execute(
+                "SELECT granted FROM source_grants WHERE source_id=? AND principal=?",
+                (sid, principal),
+            ).fetchone()
+            if grant is None or grant["granted"] != 1:
+                raise Unauthorized()
+            return {
+                "source_id": sid,
+                "title": source["title"],
+                "lifecycle": source["lifecycle"],
+                "principal": principal,
+                "granted": True,
+            }
+        finally:
+            repository.close()
+
     def register(self, source_id: str, title: str, *, actor: str = "local", idempotency_key: str):
         sid = self._id(source_id)
         if not isinstance(title, str) or not title.strip() or len(title) > 512 or "\x00" in title:
@@ -2028,13 +2172,16 @@ class SourceRepository:
             ).fetchone()
             rev = 1 if not old else old["grant_revision"] + 1
             if old and old["granted"] == int(granted):
-                return {
+                result = {
                     "source_id": sid,
                     "principal": who,
                     "granted": bool(granted),
                     "grant_revision": old["grant_revision"],
                     "unchanged": True,
                 }
+                if not granted:
+                    result["affected_card_ids"] = self._active_card_ids_for_source(sid)
+                return result
             now = _now()
             self.db.execute(
                 "INSERT INTO source_grants(source_id,principal,granted,grant_revision,changed_at_ms) "
@@ -2046,7 +2193,10 @@ class SourceRepository:
                 "UPDATE sources SET auth_revision=auth_revision+1,updated_at_ms=? WHERE source_id=?",
                 (now, sid),
             )
-            return {"source_id": sid, "principal": who, "granted": bool(granted), "grant_revision": rev}
+            result = {"source_id": sid, "principal": who, "granted": bool(granted), "grant_revision": rev}
+            if not granted:
+                result["affected_card_ids"] = self._active_card_ids_for_source(sid)
+            return result
 
         return self._write("source.grant" if granted else "source.revoke", data,
                            idempotency_key, actor, op, subject_type="source", subject_id=sid)
@@ -2089,11 +2239,15 @@ class SourceRepository:
                 if old["source_ref"] != source_ref or old["content_sha256"] != content_sha256:
                     raise Conflict()
                 return {"source_id": sid, "version_id": vid,
-                        "version_order": old["version_order"], "existing": True}
+                        "version_order": old["version_order"], "existing": True,
+                        "affected_card_ids": []}
             order = self.db.execute(
                 "SELECT COALESCE(MAX(version_order),0)+1 FROM source_versions WHERE source_id=?",
                 (sid,),
             ).fetchone()[0]
+            affected_card_ids = self._active_card_ids_for_source(
+                sid, older_than_version_order=order
+            )
             now = _now()
             self.db.execute(
                 "INSERT INTO source_versions(source_id,version_id,version_order,source_ref,content_sha256,created_at_ms) "
@@ -2107,7 +2261,13 @@ class SourceRepository:
                 "anchors_manifest_sha256,created_at_ms) VALUES(?,?,'metadata_only',NULL,NULL,?)",
                 (sid, vid, now),
             )
-            return {"source_id": sid, "version_id": vid, "version_order": order, "existing": False}
+            return {
+                "source_id": sid,
+                "version_id": vid,
+                "version_order": order,
+                "existing": False,
+                "affected_card_ids": affected_card_ids,
+            }
 
         return self._write("source.version", data, idempotency_key, actor, op,
                            subject_type="source", subject_id=sid)
@@ -2162,7 +2322,9 @@ class SourceRepository:
         }
         stored_text = normalized if raw_retention == "allowed" else None
 
-        def safe_result(order: int, *, existing: bool) -> dict[str, Any]:
+        def safe_result(
+            order: int, *, existing: bool, affected_card_ids: list[str] | None = None
+        ) -> dict[str, Any]:
             return {
                 "source_id": sid,
                 "version_id": vid,
@@ -2173,6 +2335,7 @@ class SourceRepository:
                 "raw_retained": raw_retention == "allowed",
                 "anchors": [dict(item) for item in anchors],
                 "existing": existing,
+                "affected_card_ids": list(affected_card_ids or []),
             }
 
         def op():
@@ -2241,6 +2404,9 @@ class SourceRepository:
                 "SELECT COALESCE(MAX(version_order),0)+1 FROM source_versions WHERE source_id=?",
                 (sid,),
             ).fetchone()[0]
+            affected_card_ids = self._active_card_ids_for_source(
+                sid, older_than_version_order=order
+            )
             now = _now()
             self.db.execute(
                 "INSERT INTO source_versions(source_id,version_id,version_order,source_ref,content_sha256,created_at_ms) "
@@ -2266,7 +2432,7 @@ class SourceRepository:
                     "VALUES(?,?,?,?,?)",
                     (sid, vid, item["anchor"], item["paragraph_index"], item["paragraph_sha256"]),
                 )
-            return safe_result(order, existing=False)
+            return safe_result(order, existing=False, affected_card_ids=affected_card_ids)
 
         return self._write("source.ingest", data, idempotency_key, actor, op,
                            subject_type="source", subject_id=sid)
@@ -2980,6 +3146,31 @@ class SourceRepository:
                            subject_type="card", subject_id=card_key)
 
     # --------------------------------------------------------------- search API
+    def list_approved_card_comparisons(self, *, actor: str = "local") -> list[dict[str, Any]]:
+        """Return non-evidence fields for at most ``_MAX_LIMIT`` eligible cards.
+
+        The approved-card snapshot is ordered by card id before applying this
+        deterministic bound. Evidence and source identity are never exposed.
+        """
+        actor = self._id(actor)
+        try:
+            with self._snapshot():
+                eligible, _ = self._evaluate_approved(actor)
+                fields = (
+                    "type", "title", "mechanism", "tags", "conditions", "use_cases",
+                    "limits", "uncertainties", "original_example",
+                )
+                out: list[dict[str, Any]] = []
+                for card in eligible[:_MAX_LIMIT]:
+                    comparison = {"card_id": card["card_id"]}
+                    for field in fields:
+                        if field in card:
+                            comparison[field] = card[field]
+                    out.append(comparison)
+                return out
+        except sqlite3.Error:
+            raise StorageFailure() from None
+
     def search_eligible(self, query: str | None = None, type: str | None = None,
                         tags: list[str] | None = None, source_id: str | None = None,
                         limit: int = 20, *, actor: str = "local"):
@@ -2989,7 +3180,9 @@ class SourceRepository:
         try:
             with self._snapshot():
                 eligible, blocked = self._evaluate_approved(actor)
-                if not eligible and blocked:
+                if not eligible and any(
+                    reason != "source_version_stale" for _, reason in blocked
+                ):
                     raise Unauthorized()
                 return self._apply_filters(eligible, query=query, type_=type_,
                                            tags=clean_tags, source_id=sid, limit=limit)
@@ -3039,7 +3232,10 @@ class SourceRepository:
                 elif blocked and not eligible:
                     status = "blocked"
                     reasons = {r for _, r in blocked}
-                    for candidate_reason in ("authorization_invalid", "source_inactive", "card_inactive"):
+                    for candidate_reason in (
+                        "authorization_invalid", "source_inactive", "card_inactive",
+                        "source_version_stale",
+                    ):
                         if candidate_reason in reasons:
                             reason = candidate_reason
                             break

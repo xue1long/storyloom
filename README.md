@@ -24,6 +24,7 @@
 - **R4 增量同步离线实现**：schema v6 增加 `collection_watermarks` 与 `collection_sync_locks`，支持 v4/v5→v6 升级、水位、同步服务与 `collection sync` CLI；没有真实发现或调度运行。
 - **R5 离线接口**：新增 formal query、MCP server 与 model provider 适配器；没有真实模型/内容/审核/消费，也未接入宿主 MCP。
 - 阶段1范围和证据见 `docs/r3-r5-phase1-offline.md`；P3、R4 真实启用、R5 真实消费仍待单独授权。
+- 自动化功能模块方案及本轮实现状态分别见[实施方案](docs/StoryLoom_自动化功能模块实施方案_V1.0.md)和[实施进展报告](docs/StoryLoom_自动化功能模块实施进展报告_V1.0.md)。进展报告记录了 AT-01–AT-25 状态、离线测试证据和真实环境未运行项。
 
 ## 独立验证
 
@@ -131,6 +132,8 @@ python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 
 研究 Skill 整合检查（2026-12-23）：当前工作区原地回归 **Ran 303 tests，2 failures**，原因是被 Git 忽略的本机 `config/collection.local.json` 启用了 Tavily，而两项 dry-run 测试假设默认 provider disabled；未查看或修改该本地文件。相同代码在不含该忽略文件的临时副本中 **Ran 303 tests in 38.836s — OK**。本轮没有真实网络调用。详见[整合报告](docs/StoryLoom%20专项研究能力整合报告%20V1.0.md)。
 
+本轮实施候选在不含本机采集配置的临时副本中全量回归 **337 tests，2 skipped — OK**；两个 skip 对应 AT-03 中尚无 transient review artifact 和公开导出 API 的阻塞项。逐项 AT 状态见[实施进展报告](docs/StoryLoom_自动化功能模块实施进展报告_V1.0.md)。
+
 ## 研究 Skills 与素材卡规范
 
 - [storyloom-research-router](skills/storyloom-research-router/SKILL.md) 是总路由入口：根据你的任务选一个主要研究 Skill，只有存在独立子问题或证据缺口时再增加专项；库查询和来源/卡片生命周期操作则转到现有 StoryLoom 接口。它不会默认调用全部七个。
@@ -142,6 +145,10 @@ python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 - 规范正文唯一权威位置为 [`docs/standards/`](docs/standards/NML-STD-001-APP-001_十六研究视角素材卡填写规范_V1.1.md)：用户列出的 APP-001 和六份专项规范之外，另归档了 novel-distillation 明确引用的 NML-STD-001 V1.0 上位标准。原始路径、编号/版本和 SHA-256 见[资产清单](docs/standards/研究资产清单.md)，字段和冲突审查见[兼容性矩阵](docs/StoryLoom%20研究%20Skill%20与素材卡规范兼容性矩阵.md)，整合状态见[专项研究能力整合报告](docs/StoryLoom%20专项研究能力整合报告%20V1.0.md)。
 
 本次 M02 人物专项预检使用仓库内 `P0-M02-CHARACTER` 合成样本，经现有离线 Extract → Distill → Validate 产生待审草稿；这只验证既有 fixture 接口和门禁，不代表真实模型、真实作品研究、人工审批或生产接入。详见整合报告。
+
+## 自动化功能模块实施方案
+
+- [StoryLoom 自动化功能模块实施方案 V1.0](docs/StoryLoom_%E8%87%AA%E5%8A%A8%E5%8C%96%E5%8A%9F%E8%83%BD%E6%A8%A1%E5%9D%97%E5%AE%9E%E6%96%BD%E6%96%B9%E6%A1%88_V1.0.md) 以 NML-PLAN-001 的 P0–P4 阶段和 AT-01–AT-25 为追踪基线，注明当前复用能力、待补缺口和每阶段退出条件。AT 状态须以绑定当前候选的实测证据为准；原始方案归档及 SHA-256 见[研究资产清单](docs/standards/%E7%A0%94%E7%A9%B6%E8%B5%84%E4%BA%A7%E6%B8%85%E5%8D%95.md)。
 
 ## 目录
 

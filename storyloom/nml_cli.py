@@ -545,10 +545,17 @@ def _h_list(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 def _h_source_ingest(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    # Read and validate the explicit input before touching the database so
-    # invalid input never creates a database or leaves partial state.
+    repository_type = _sqlite_source.SourceRepository
+    if not callable(getattr(repository_type, "ingest_text", None)):
+        raise _CliError("unsupported", "source ingestion is not supported")
+    preflight = getattr(repository_type, "preflight_source_ingest", None)
+    if not callable(preflight):
+        raise _CliError("unsupported", "source authorization preflight is not supported")
+    preflight(args.db, args.source_id, actor=DEFAULT_ACTOR)
+
     text = _read_text_input(args.text_file)
     with _repo(args.db) as repository:
+        # New writes still recheck the grant within the ingest transaction.
         ingest_text = _optional_method(
             repository, "ingest_text", "source ingestion is not supported"
         )

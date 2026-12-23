@@ -546,6 +546,42 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertNotIn(forbidden, blob)
 
     # --------------------------------------------------------------- tests
+    def test_approved_duplicate_identity_preserves_scope_across_sources(self):
+        sample = self.samples["P0-M02-CHARACTER"]
+        self.ingest("prior-scope", sample["text"])
+        self.ingest("new-scope", sample["text"])
+        prior = run_pipeline(self.repo, "prior-scope", "v1", *self.providers(sample))
+        prior_item, = prior["stages"]["distill"]["items"][0]["cards"]
+        prior_id = prior_item["card_id"]
+        self.repo.approve(prior_id, 1, idempotency_key="test-approve-scope")
+
+        base = sample["distill"]["cards"][0]
+        changes = {
+            "conditions": ["Only when the request was made in public."],
+            "limits": ["The negotiation ends if the ledger is lost."],
+            "use_cases": ["Stage a dispute between two witnesses."],
+            "tags": ["public commitment"],
+            "uncertainties": ["The witness may have missed the agreement."],
+            "original_example": "A hypothetical clerk posts the due date on a noticeboard.",
+        }
+        variants = [{**base, field: value} for field, value in changes.items()]
+        report = run_pipeline(
+            self.repo, "new-scope", "v1", *self.providers(sample, distill_fixture={"cards": [*variants, base]}),
+            limits={"max_cards_per_candidate": len(variants) + 1},
+        )
+        self.assertEqual("completed_with_rejections", report["status"])
+        *review, exact = report["stages"]["distill"]["items"][0]["cards"]
+        self.assertEqual(len(changes), len(review))
+        for field, item in zip(changes, review):
+            with self.subTest(field=field):
+                self.assertEqual("created", item["status"], item)
+                self.assertEqual("NEEDS_REVIEW", item["recommendation"])
+                self.assertEqual([prior_id], [hint["card_id"] for hint in item["near_duplicate_hints"]])
+                self.assertIsNone(self.repo.get_card(item["card_id"])["approval"])
+        self.assertEqual("rejected", exact["status"], exact)
+        self.assertIn("G04:exact_duplicate_existing_card", exact["reasons"])
+        self.assertIsNone(exact["card_id"])
+
     def test_p0_five_synthetic_samples_create_unapproved_drafts_and_require_approval(self):
         self.assertEqual(
             {"M02", "M04", "M05", "M06", "M11"},

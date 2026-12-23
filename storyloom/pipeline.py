@@ -31,6 +31,7 @@ from typing import Any, Protocol, runtime_checkable
 
 try:  # package import
     from . import quality as _quality
+    from .model_provider import ModelProvider, ModelProviderError
     from .sqlite_source import (
         ALLOWED_TYPES,
         Conflict,
@@ -44,6 +45,7 @@ try:  # package import
     )
 except ImportError:  # direct script/dir import
     import quality as _quality  # type: ignore
+    from model_provider import ModelProvider, ModelProviderError  # type: ignore
     from sqlite_source import (  # type: ignore
         ALLOWED_TYPES,
         Conflict,
@@ -83,6 +85,8 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SAFE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,48}$")
 _SAFE_CLASS_RE = re.compile(r"[^A-Za-z0-9_]")
+_PROVIDER_OUTPUT_CODES = ("invalid_output", "output_too_large")
+_MAX_COMPARISON_HINTS = 5
 
 _FALLBACK_TEMPLATES = {
     "extract": (
@@ -198,6 +202,14 @@ def _safe_code(exc: BaseException) -> str:
 def _safe_error_class(exc: BaseException) -> str:
     name = _SAFE_CLASS_RE.sub("", type(exc).__name__)[:48]
     return name or "Exception"
+
+
+def _provider_failure_details(exc: Exception) -> dict[str, str]:
+    error_code = "provider_error"
+    if isinstance(exc, PipelineProviderError) and exc.code in (*_PROVIDER_OUTPUT_CODES, "invalid_fixture"):
+        error_code = exc.code
+    error_class = type(exc).__name__ if type(exc) in (PipelineProviderError, RuntimeError) else "Exception"
+    return {"reason": "provider_error", "error_code": error_code, "error_class": error_class}
 
 
 # ---------------------------------------------------------------------------
@@ -496,10 +508,6 @@ class ModelStageProvider:
     offline = False
 
     def __init__(self, runtime_config: Any, permission: Any, stage: str, *, transport=None, model_provider=None):
-        try:
-            from .model_provider import ModelProvider
-        except ImportError:
-            from model_provider import ModelProvider  # type: ignore
         if stage not in ("extract", "distill"):
             raise InvalidInput()
         self.stage = stage
@@ -523,6 +531,9 @@ class ModelStageProvider:
         try:
             return self._provider.call(self.stage, request, self._permission,
                                        {"max_calls": 10_000, "max_input_chars": self._provider.config.max_input_chars})
+        except ModelProviderError as exc:
+            code = exc.reason if exc.reason in _PROVIDER_OUTPUT_CODES else "provider_error"
+            raise PipelineProviderError(code) from None
         except Exception:
             raise PipelineProviderError("provider_error") from None
 
@@ -1385,9 +1396,7 @@ def run_pipeline(
             extract_failed = True
             extract_failure = {
                 "stage": "extract",
-                "reason": "provider_error",
-                "error_code": _safe_code(exc),
-                "error_class": _safe_error_class(exc),
+                **_provider_failure_details(exc),
             }
         raw_candidates: list[Any] = []
         warning_count = 0
@@ -1640,6 +1649,15 @@ def run_pipeline(
     }
     distill_failed = False
     cards_created = cards_existing = cards_rejected = cards_pass = cards_needs_review = 0
+    existing_cards = []
+    if accepted_candidates and norm_limits["max_total_cards"] > 0 and provider_calls < norm_limits["max_provider_calls"]:
+        try:
+            # Comparison uses an authority snapshot. Keep prior card content out of provider requests.
+            existing_cards = repo.list_approved_card_comparisons(actor=actor)
+        except NMLError as exc:
+            distill_failed = True
+            failures.append({"stage": "distill", "reason": "comparison_read_failed", "error_code": exc.code})
+            unprocessed.append({"stage": "distill", "reason": "comparison_read_failed", "count": len(accepted_candidates)})
     cards_received = 0
     candidate_ordinal_map: dict[str, int] = {}
     for position, cand in enumerate(accepted_candidates, start=1):
@@ -1714,9 +1732,7 @@ def run_pipeline(
             failure = {
                 "stage": "distill",
                 "candidate_id": cid,
-                "reason": "provider_error",
-                "error_code": _safe_code(exc),
-                "error_class": _safe_error_class(exc),
+                **_provider_failure_details(exc),
             }
         raw_cards: list[Any] = []
         if failure is None:
@@ -1792,7 +1808,7 @@ def run_pipeline(
                     card_raw["evidence"] = copy.deepcopy(candidate_evidence)
                 if "uncertainties" not in card_raw or card_raw.get("uncertainties") is None:
                     card_raw["uncertainties"] = copy.deepcopy(payload.get("uncertainties", []))
-            card_gate = _quality.evaluate_card_gates(card_raw, candidate_context, existing_cards=None)
+            card_gate = _quality.evaluate_card_gates(card_raw, candidate_context, existing_cards=existing_cards)
             _record_gate_aggregate(gate_results["card_gates"], card_gate, card_gate["ok"])
             _record_q_flags(gate_results["card_q_flags"], card_gate)
             if card_gate["recommendation"] == "REJECT":
@@ -1909,6 +1925,9 @@ def run_pipeline(
                     "recommendation": recommendation,
                     "gates": _gate_status_summary(card_gate),
                     "soft_flags": list(card_gate.get("soft_flags", [])),
+                    "near_duplicate_hints": sorted(
+                        card_gate["near_duplicate_hints"], key=lambda hint: -hint["similarity"],
+                    )[:_MAX_COMPARISON_HINTS],
                     "q_flags": _q_flags(card_gate),
                 }
             )
@@ -1935,7 +1954,11 @@ def run_pipeline(
 
     distill_stage["status"] = "failed" if distill_failed else "completed"
     if distill_failed:
-        distill_stage["reason"] = failures[-1].get("reason", "provider_error") if failures else "provider_error"
+        failure = failures[-1]
+        distill_stage["reason"] = failure["reason"]
+        for field in ("error_code", "error_class"):
+            if field in failure:
+                distill_stage[field] = failure[field]
     distill_stage["counts"] = {
         "candidates_received": len(accepted_candidates),
         "candidates_processed": sum(1 for item in distill_stage["items"] if item.get("status") in ("completed", "failed")),

@@ -242,6 +242,43 @@ class CollectionIncrementalTests(unittest.TestCase):
         self.assertEqual(1, list(states.values()).count("approved"))
         self.assertEqual(1, list(states.values()).count("reapproval_required"))
         self.assertEqual(2, sum(self.repo.get_collection_watermark(pid) is not None for pid in states))
+        with patch.object(service, "direct_origin_fetch", side_effect=AssertionError("completed work was fetched again")) as fetch:
+            recovery = service.sync(
+                self.repo, due_after_seconds=3600, max_items=2, idempotency_key="partial-recovery",
+            )
+        self.assertEqual(0, recovery["planned"])
+        self.assertEqual(1, recovery["blocked"])
+        fetch.assert_not_called()
+
+    def test_sync_budget_exhaustion_preserves_completed_and_reports_unstarted(self):
+        self._approved_direct("PROP-budget-a")
+        self._approved_direct("PROP-budget-b")
+        self._approved_direct("PROP-budget-c")
+        ticks = iter((0.0, 0.0, 2.0))
+        with (
+            patch.object(service.time, "monotonic", side_effect=lambda: next(ticks)),
+            patch.object(
+                service, "direct_origin_fetch",
+                return_value={"text": "Synthetic completed collection."},
+            ) as fetch,
+        ):
+            result = service.sync(
+                self.repo, due_after_seconds=0, max_items=3, idempotency_key="budget-key",
+                budget_seconds=1.0,
+            )
+        self.assertEqual(3, result["planned"])
+        self.assertEqual(1, result["succeeded"])
+        self.assertEqual(1, result["failed"])
+        self.assertEqual(2, len(result["results"]))
+        self.assertEqual("success", result["results"][0]["status"])
+        self.assertEqual("budget_exhausted", result["results"][1]["reason"])
+        self.assertEqual(1, fetch.call_count)
+        unstarted = set(("PROP-budget-a", "PROP-budget-b", "PROP-budget-c")) - {
+            item["proposal_id"] for item in result["results"]
+        }
+        self.assertEqual(1, len(unstarted))
+        self.assertIsNone(self.repo.get_collection_watermark(next(iter(unstarted))))
+        self.assertEqual(0, self.repo.db.execute("SELECT COUNT(*) FROM collection_sync_locks").fetchone()[0])
 
     def test_reapproval_then_retry_succeeds_with_new_revision(self):
         self._approved_direct("PROP-retry")

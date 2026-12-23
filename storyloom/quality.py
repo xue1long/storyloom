@@ -512,11 +512,8 @@ def candidate_fingerprint(payload: Any) -> str | None:
         return None
 
 
-def card_fingerprint(content: Any) -> str | None:
-    """Deterministic exact-duplicate fingerprint for card content."""
-    if not isinstance(content, dict):
-        return None
-    core = {
+def _card_content_fields(content: dict[str, Any]) -> dict[str, Any]:
+    return {
         "type": content.get("type"),
         "title": content.get("title"),
         "mechanism": content.get("mechanism"),
@@ -526,12 +523,30 @@ def card_fingerprint(content: Any) -> str | None:
         "limits": content.get("limits", []),
         "uncertainties": content.get("uncertainties", []),
         "original_example": content.get("original_example"),
-        "evidence": [list(x) for x in _evidence_key(content.get("evidence"))],
     }
+
+
+def card_fingerprint(content: Any) -> str | None:
+    """Deterministic exact-duplicate fingerprint for card content."""
+    if not isinstance(content, dict):
+        return None
+    core = _card_content_fields(content)
+    core["evidence"] = [list(x) for x in _evidence_key(content.get("evidence"))]
     try:
         return _sha(_canonical(core))
     except (TypeError, ValueError):
         return None
+
+
+def _semantic_card_identity(content: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the card's full applicability in its identity across evidence sources."""
+    core = _card_content_fields(content)
+    for field in ("type", "title", "mechanism"):
+        value = core[field]
+        if not isinstance(value, str) or not value.strip():
+            return None
+        core[field] = " ".join(value.casefold().split())
+    return core
 
 
 # ---------------------------------------------------------------------------
@@ -1095,9 +1110,11 @@ def evaluate_card_gates(
 
     # ---- G04 existing duplicates (exact) and near-duplicate hints
     if is_dict and fingerprint is not None and isinstance(existing_cards, (list, tuple)):
+        semantic_identity = _semantic_card_identity(content)
         for existing in existing_cards:
             if not isinstance(existing, dict):
                 continue
+            old = existing["content"] if isinstance(existing.get("content"), dict) else existing
             existing_fp = existing.get("fingerprint")
             if isinstance(existing.get("content"), dict):
                 existing_fp = existing_fp if _is_sha(existing_fp) else card_fingerprint(existing["content"])
@@ -1105,14 +1122,15 @@ def evaluate_card_gates(
                 existing_fp = card_fingerprint(existing)
             if not _is_sha(existing_fp):
                 existing_fp = existing.get("content_sha256")
-            if existing_fp == fingerprint:
+            if existing_fp == fingerprint or (
+                semantic_identity is not None and semantic_identity == _semantic_card_identity(old)
+            ):
                 _fail(gates, "G04", "exact_duplicate_existing_card")
                 continue
             same_type = existing.get("type") == content.get("type") or (
                 isinstance(existing.get("content"), dict) and existing["content"].get("type") == content.get("type")
             )
             if same_type:
-                old = existing.get("content") if isinstance(existing.get("content"), dict) else existing
                 score = similarity_score(
                     f"{content.get('title', '')} {content.get('mechanism', '')}",
                     f"{old.get('title', '')} {old.get('mechanism', '')}",

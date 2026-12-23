@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from storyloom import nml_cli
-from storyloom.sqlite_source import SourceRepository
+from storyloom.sqlite_source import NotFound, SCHEMA_VERSION, SourceRepository, Unauthorized
 
 
 def _sha(data: bytes = b"synthetic") -> str:
@@ -793,14 +794,25 @@ class FullFlowCliTests(CliTestCase):
 
 
 class _IngestRepo:
-    """Fake repository recording ingest_text calls."""
+    """Fake repository recording preflight and ingest calls."""
 
     calls = []
     inits = []
+    preflights = []
+    grants = ({"principal": "local", "granted": 1},)
 
     def __init__(self, *args, initialize=True, **kwargs):
         type(self).inits.append(initialize)
         self._db = str(args[0]) if args else "/abs/db/nml.sqlite3"
+
+    @classmethod
+    def preflight_source_ingest(cls, db_path, source_id, *, actor="local"):
+        cls.preflights.append((db_path, source_id, actor))
+        if source_id not in ("src-1", "src-2"):
+            raise NotFound()
+        if not any(grant["principal"] == actor and grant["granted"] == 1 for grant in cls.grants):
+            raise Unauthorized()
+        return {"source_id": source_id, "lifecycle": "active", "principal": actor, "granted": True}
 
     def ingest_text(
         self,
@@ -854,6 +866,7 @@ class SourceIngestCliTests(CliTestCase):
         super().setUp()
         _IngestRepo.calls = []
         _IngestRepo.inits = []
+        _IngestRepo.preflights = []
 
     def test_ingest_allowed_and_denied_summary_is_safe(self):
         text = self.write(
@@ -887,6 +900,7 @@ class SourceIngestCliTests(CliTestCase):
             self.assertEqual("local", call["actor"])
             self.assertEqual("k1", call["idempotency_key"])
             self.assertEqual([True], _IngestRepo.inits)
+            self.assertEqual([(self.db, "src-1", "local")], _IngestRepo.preflights)
 
             # Flat command, denied raw retention, explicit source ref.
             rc, payload, out_text = self.cli(
@@ -899,6 +913,9 @@ class SourceIngestCliTests(CliTestCase):
             self.assertEqual("denied", _IngestRepo.calls[1]["raw_retention"])
             self.assertEqual("synthetic://ref/2", _IngestRepo.calls[1]["source_ref"])
             self.assertEqual("k2", _IngestRepo.calls[1]["idempotency_key"])
+            self.assertEqual([True, True], _IngestRepo.inits)
+            self.assertEqual([(self.db, "src-1", "local"), (self.db, "src-2", "local")],
+                             _IngestRepo.preflights)
 
     def test_ingest_reads_text_from_stdin(self):
         with mock.patch.object(nml_cli._sqlite_source, "SourceRepository", _IngestRepo):
@@ -909,8 +926,10 @@ class SourceIngestCliTests(CliTestCase):
         self.assertEqual(0, rc, out_text)
         self.assertEqual("Synthetic stdin body.", _IngestRepo.calls[0]["text"])
         self.assertNotIn("Synthetic stdin body", out_text)
+        self.assertEqual([True], _IngestRepo.inits)
+        self.assertEqual([(self.db, "src-1", "local")], _IngestRepo.preflights)
 
-    def test_ingest_invalid_input_rejected_before_repository(self):
+    def test_ingest_invalid_input_rejected_before_open_for_write(self):
         missing = str(self.tmp / "missing.txt")
         utf8 = self.write("bad.txt", b"\xff\xfe\x00\x01")
         huge = self.write("huge.txt", b"a" * (nml_cli.MAX_INPUT_TEXT_BYTES + 10))
@@ -932,6 +951,8 @@ class SourceIngestCliTests(CliTestCase):
                 self.assertNotIn("missing.txt", out_text)
                 self.assertNotIn("secret.txt", out_text)
         self.assertEqual([], _IngestRepo.calls)
+        self.assertEqual([], _IngestRepo.inits)
+        self.assertEqual([(self.db, "src-1", "local")] * 3, _IngestRepo.preflights)
         self.assertFalse(Path(self.db).exists())
 
         # Missing --key is rejected without touching the database.
@@ -940,6 +961,25 @@ class SourceIngestCliTests(CliTestCase):
             "ingest", "src-1", "v1", "--text-file", secret_text
         )
         self.assert_safe_error(rc, payload, out_text, codes=("invalid_args",))
+        self.assertFalse(Path(self.db).exists())
+
+    def test_ingest_denied_grant_rejected_before_input_read(self):
+        text = self.write("private.txt", "Synthetic private content.")
+        for grants in ((), ({"principal": "local", "granted": 0},)):
+            with (
+                self.subTest(grants=grants),
+                mock.patch.object(nml_cli._sqlite_source, "SourceRepository", _IngestRepo),
+                mock.patch.object(_IngestRepo, "grants", grants),
+                mock.patch.object(nml_cli, "_read_text_input") as read_input,
+            ):
+                rc, payload, out_text = self.cli(
+                    "source", "ingest", "src-1", "v1", "--text-file", text, "--key", "k1",
+                )
+                self.assert_safe_error(rc, payload, out_text, codes=("unauthorized",))
+                read_input.assert_not_called()
+        self.assertEqual([], _IngestRepo.inits)
+        self.assertEqual([(self.db, "src-1", "local")] * 2, _IngestRepo.preflights)
+        self.assertEqual([], _IngestRepo.calls)
         self.assertFalse(Path(self.db).exists())
 
     def test_ingest_unsupported_when_repository_lacks_method(self):
@@ -1520,6 +1560,55 @@ class SourceTextIntegrationTests(CliTestCase):
         self.assertFalse(payload["ok"])
         self.assertNotIn("Traceback", out_text)
         self.assertNotIn(str(self.tmp), out_text)
+
+    def make_v5_database(self, *, drop_required_trigger=False):
+        self._setup("legacy-src")
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DROP TABLE collection_watermarks")
+            db.execute("DROP TABLE collection_sync_locks")
+            db.execute("UPDATE schema_meta SET schema_version=5 WHERE singleton=1")
+            if drop_required_trigger:
+                db.execute("DROP TRIGGER events_no_update")
+
+    def test_ingest_authorized_v5_upgrades_only_after_input_is_read(self):
+        self.make_v5_database()
+        body = "Synthetic body for v5 source ingest."
+        text = self.write("legacy-input.txt", body)
+        original_read = nml_cli._read_text_input
+
+        def read_with_schema_check(path):
+            with contextlib.closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual((5,), db.execute("SELECT schema_version FROM schema_meta").fetchone())
+            return original_read(path)
+
+        with mock.patch.object(nml_cli, "_read_text_input", side_effect=read_with_schema_check) as read:
+            rc, payload, out_text = self.cli(
+                "source", "ingest", "legacy-src", "v1", "--text-file", text, "--key", "legacy-ingest",
+            )
+        self.assertEqual(0, rc, out_text)
+        read.assert_called_once_with(text)
+        self.assertEqual("legacy-src", payload["result"]["source_id"])
+        self.assertNotIn(body, out_text)
+        with SourceRepository(self.db, initialize=False) as repo:
+            self.assertEqual(SCHEMA_VERSION, repo.status()["schema_version"])
+            self.assertTrue(repo.doctor()["ok"])
+            paragraph, = repo.get_paragraphs("legacy-src", "v1")
+            self.assertEqual(("p0001", body), (paragraph["anchor"], paragraph["text"]))
+
+    def test_ingest_v5_missing_required_trigger_blocks_before_input_read(self):
+        self.make_v5_database(drop_required_trigger=True)
+        text = self.write("private-legacy.txt", "Synthetic body from an invalid v5 authority.")
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            before = tuple(db.iterdump())
+        with mock.patch.object(nml_cli, "_read_text_input") as read:
+            rc, payload, out_text = self.cli(
+                "source", "ingest", "legacy-src", "v1", "--text-file", text, "--key", "legacy-ingest",
+            )
+        self.assert_safe_error(rc, payload, out_text, codes=("schema_mismatch",))
+        self.assertNotIn("private-legacy.txt", out_text)
+        read.assert_not_called()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(before, tuple(db.iterdump()))
 
 
 @unittest.skipUnless(_PIPELINE_READY, "pipeline module/repository API not landed yet")
