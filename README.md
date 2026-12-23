@@ -129,6 +129,20 @@ python -B -m unittest discover -s storyloom/tests -p "test_*.py"
 
 阶段1集成全量实测（2026-12-22）：**Ran 288 tests in 42.184s — OK**（退出码 0）。覆盖基础仓库、采集传输与增量同步、formal query、MCP、model provider 等测试；细节见 `docs/r3-r5-phase1-offline.md`。此前 P1–P2 离线恢复记录为 220 tests OK。
 
+研究 Skill 整合检查（2026-12-23）：当前工作区原地回归 **Ran 303 tests，2 failures**，原因是被 Git 忽略的本机 `config/collection.local.json` 启用了 Tavily，而两项 dry-run 测试假设默认 provider disabled；未查看或修改该本地文件。相同代码在不含该忽略文件的临时副本中 **Ran 303 tests in 38.836s — OK**。本轮没有真实网络调用。详见[整合报告](docs/StoryLoom%20专项研究能力整合报告%20V1.0.md)。
+
+## 研究 Skills 与素材卡规范
+
+- [storyloom-research-router](skills/storyloom-research-router/SKILL.md) 是总路由入口：根据你的任务选一个主要研究 Skill，只有存在独立子问题或证据缺口时再增加专项；库查询和来源/卡片生命周期操作则转到现有 StoryLoom 接口。它不会默认调用全部七个。
+- 七个独立入口位于 [`skills/`](skills/README.md)。七份研究 Skill 原件均保存在各自目录的 `references/original-source.md`。新增收到的小说综合拆解 Skill 自述为 V0.1.0 新增候选，不是找回的历史原件；该说明已原样保留。
+- 在支持 Skill 的宿主中，按 `storyloom-research-router` 名称调用总路由；宿主若不支持嵌套 Skill 调用，路由会退回到读取本仓库相应的 `SKILL.md`。直接使用仓库时，也可打开 [`skills/README.md`](skills/README.md) 选入口。项目文件不保证某个宿主支持具体触发命令或已经成功加载 Skill；本仓库没有接入宿主 Skill/MCP。
+- 十六研究视角是 M01–M16 的发现/分析角度，六份专项规范分别帮助深入研究创意与故事内核、情节、人物、世界观、场景表达和领域事实。它们共同使用现有十种正式素材类型和统一 Candidate / MaterialCard，不建立专项数据库或审批流。M16 负责综合归纳与去重，不是新类型。
+- 独立研究可交付证据索引和专项研究稿；全面拆解由 novel-distillation 组合多个视角并按需路由专项；正式入库只提交经筛选的 Candidate 和 MaterialCard 草稿，需经过现有验证和人工审批后才进入正式查询。
+- StoryLoom 负责创作知识的生产、管理、SQLite 存储与检索；研究 Skill 负责作品研究、专项分析和机制蒸馏；`screenwriting-skills` 在职责上消费已审核知识并辅助原创剧本开发。两仓当前没有被本次接入为自动联动系统。
+- 规范正文唯一权威位置为 [`docs/standards/`](docs/standards/NML-STD-001-APP-001_十六研究视角素材卡填写规范_V1.1.md)：用户列出的 APP-001 和六份专项规范之外，另归档了 novel-distillation 明确引用的 NML-STD-001 V1.0 上位标准。原始路径、编号/版本和 SHA-256 见[资产清单](docs/standards/研究资产清单.md)，字段和冲突审查见[兼容性矩阵](docs/StoryLoom%20研究%20Skill%20与素材卡规范兼容性矩阵.md)，整合状态见[专项研究能力整合报告](docs/StoryLoom%20专项研究能力整合报告%20V1.0.md)。
+
+本次 M02 人物专项预检使用仓库内 `P0-M02-CHARACTER` 合成样本，经现有离线 Extract → Distill → Validate 产生待审草稿；这只验证既有 fixture 接口和门禁，不代表真实模型、真实作品研究、人工审批或生产接入。详见整合报告。
+
 ## 目录
 
 ```
@@ -140,6 +154,9 @@ storyloom/                      # 本独立仓库根目录
 ├── config/
 │   └── collection.example.json   # 默认禁用；本地 collection.local.json 已 gitignore
 ├── docs/
+│   ├── standards/                 # 七份目标规范及一份补充上位标准；每份只有一个权威位置
+│   ├── StoryLoom 研究 Skill 与素材卡规范兼容性矩阵.md
+│   ├── StoryLoom 专项研究能力整合报告 V1.0.md
 │   ├── product-baseline-v1.1.md
 │   ├── architecture-root-cause-v1.0.md
 │   ├── transaction-schema-contract-v1.0.md
@@ -153,6 +170,11 @@ storyloom/                      # 本独立仓库根目录
 │   ├── development-report-v1.2-r1r2.md
 │   ├── collection-offline-p1-p2.md
 │   └── r3-r5-phase1-offline.md
+├── skills/                       # 一个总路由、七个研究入口与七份原始 Skill 副本
+│   ├── README.md
+│   ├── storyloom-research-router/
+│   ├── novel-distillation/
+│   └── six received specialist Skills/
 └── storyloom/
     ├── __init__.py
     ├── sqlite_source.py
